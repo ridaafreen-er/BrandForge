@@ -30,7 +30,11 @@ Open http://localhost:3000 and register an account. Passwords are stored as PBKD
 
 Set `CORS_ORIGINS` to the exact frontend origin(s), comma-separated. For a production frontend and backend on separate domains, set `SESSION_COOKIE_SECURE=true` and `SESSION_COOKIE_SAMESITE=none`; HTTPS is required. Local development uses `SESSION_COOKIE_SECURE=false` and `SESSION_COOKIE_SAMESITE=lax`.
 
-AI provider keys are optional. Without them BrandForge runs its clearly labeled demo content engine. Provider OAuth variables in `backend/.env.example` are placeholders only; live social account connection and publishing are not implemented yet.
+AI provider keys are optional. Without them BrandForge runs its clearly labeled demo content engine. X supports OAuth 2.0 PKCE and live text/video posts once the X app credentials and encryption key are configured. Instagram, LinkedIn, and WordPress connections remain demo-only.
+
+Reel scripts can be exported as vertical MP4 videos with the included free local storyboard renderer. It animates the script and scene copy into a branded video without a paid video API. It does not synthesize photoreal AI footage. A generated Audio Ad voiceover from the same campaign can be mixed into the Reel. New video exports require fresh asset approval before publishing.
+
+Reel MP4 exports can include a generated voiceover from the same campaign's Audio Ad asset. Generate the voiceover in the Audio Ad editor first; text-to-speech requires `GEMINI_API_KEY`. X is available as a labeled demo publishing destination only. Live X publishing requires OAuth, X developer access, and API credits.
 
 ## Deployment
 

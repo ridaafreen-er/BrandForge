@@ -1,13 +1,16 @@
-import os, io, json, uuid, zipfile, sqlite3, threading, mimetypes, hashlib, hmac, secrets, re
+import os, io, json, uuid, zipfile, sqlite3, threading, mimetypes, hashlib, hmac, secrets, re, base64
 from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 import agents as A
+import video as V
+import x_platform as X
+from cryptography.fernet import Fernet
 
 DATA = os.getenv("DATA_DIR", "./data"); os.makedirs(DATA + "/media", exist_ok=True)
 DB = DATA + "/brandforge.db"; lock = threading.Lock(); pool = ThreadPoolExecutor(6)
@@ -22,6 +25,9 @@ with sqlite3.connect(DB) as c:
     if "user_id" not in cols: c.execute("ALTER TABLE docs ADD COLUMN user_id TEXT")
     c.execute("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,email TEXT UNIQUE,password_hash TEXT,created TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,user_id TEXT,expires REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS oauth_states(state TEXT PRIMARY KEY,user_id TEXT,verifier TEXT,expires REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS x_accounts(user_id TEXT PRIMARY KEY,x_user_id TEXT,username TEXT,access_enc TEXT,refresh_enc TEXT,expires REAL,created TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS x_publish_jobs(user_id TEXT,asset_id TEXT,status TEXT,post_id TEXT,url TEXT,created TEXT,PRIMARY KEY(user_id,asset_id))")
 def put(kind, id, data, parent=""):
     uid = current_user.get()
     if not uid: raise HTTPException(401, "Sign in required.")
@@ -57,7 +63,7 @@ async def session_middleware(request: Request, call_next):
         if row: uid = row[0][0]
     token = current_user.set(uid)
     try:
-        public = request.url.path in ("/api/status", "/api/auth/register", "/api/auth/login", "/api/auth/me", "/api/auth/logout")
+        public = request.method == "OPTIONS" or request.url.path in ("/api/status", "/api/auth/register", "/api/auth/login", "/api/auth/me", "/api/auth/logout")
         if request.url.path.startswith("/api/") and not public and not uid:
             return Response(json.dumps({"detail":"Sign in required."}), status_code=401, media_type="application/json")
         return await call_next(request)
@@ -116,23 +122,130 @@ class Brief(BaseModel):
     platforms: list[str] = A.PLATFORMS; logo: str = ""; product_image: str = ""
 
 @app.get("/api/status")
-def status(): return {"engine": A.engine_name(), "llm": A.provider(), "voice": bool(os.getenv("GEMINI_API_KEY")), "images": bool(os.getenv("GEMINI_API_KEY")), "video": False}
+def status(): return {"engine": A.engine_name(), "llm": A.provider(), "voice": bool(os.getenv("GEMINI_API_KEY")), "images": bool(os.getenv("GEMINI_API_KEY")), "video": True, "video_mode": "free_storyboard_renderer"}
 
 @app.get("/api/accounts")
 def accounts():
-    # Report readiness without returning credential values. Connections remain disabled
-    # until an authenticated user/session model is added to enforce account ownership.
     providers = {
         "instagram": ("META_APP_ID", "META_APP_SECRET"),
         "linkedin": ("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"),
+        "x": ("X_CLIENT_ID", "X_CLIENT_SECRET"),
         "wordpress": ("WORDPRESS_CLIENT_ID", "WORDPRESS_CLIENT_SECRET"),
     }
     configured = {p: all(os.getenv(k) for k in keys) for p, keys in providers.items()}
-    return {"mode": "demo", "accounts": [{"platform": p, "connected": False,
-            "authorization": "Not connected", "account_name": None,
-            "oauth_configured": configured[p], "authorization_available": False,
-            "unavailable_reason": "User authentication and per-user account ownership are not implemented."}
-            for p in providers]}
+    uid=current_user.get(); xrow=q("SELECT username FROM x_accounts WHERE user_id=?",(uid,))
+    encryption_ready=bool(os.getenv("TOKEN_ENCRYPTION_KEY")); x_ready=configured["x"] and bool(os.getenv("X_REDIRECT_URI")) and encryption_ready
+    result=[]
+    for p in providers:
+        connected=bool(xrow) if p=="x" else False
+        result.append({"platform":p,"connected":connected,"authorization":"Authorized" if connected else "Not connected",
+            "account_name":("@"+xrow[0][0]) if connected else None,"oauth_configured":configured[p],
+            "authorization_available":x_ready if p=="x" else False,
+            "unavailable_reason":None if p=="x" and x_ready else ("OAuth credentials, redirect URI, or token encryption key are not configured." if p=="x" else "This provider connection is not implemented yet.")})
+    return {"mode":"mixed","accounts":result}
+
+def token_cipher():
+    key=os.getenv("TOKEN_ENCRYPTION_KEY")
+    if not key: raise HTTPException(503,"Set TOKEN_ENCRYPTION_KEY on the backend before connecting X.")
+    try: return Fernet(key.encode())
+    except Exception: raise HTTPException(503,"TOKEN_ENCRYPTION_KEY must be a valid Fernet key.")
+
+def x_redirect_uri():
+    value=os.getenv("X_REDIRECT_URI")
+    if not value: raise HTTPException(503,"Set X_REDIRECT_URI on the backend.")
+    return value
+
+def frontend_redirect(status):
+    base=os.getenv("FRONTEND_URL") or os.getenv("CORS_ORIGINS","http://localhost:3000").split(",")[0].strip()
+    from urllib.parse import urlencode
+    return RedirectResponse(base.rstrip("/")+"/?"+urlencode({"oauth":status}),status_code=303)
+
+@app.get("/api/accounts/x/connect")
+def connect_x():
+    if not os.getenv("X_CLIENT_ID"): raise HTTPException(503,"Set X_CLIENT_ID on the backend.")
+    token_cipher(); redirect=x_redirect_uri(); uid=current_user.get()
+    state=secrets.token_urlsafe(32); verifier=secrets.token_urlsafe(64)
+    challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    with lock, sqlite3.connect(DB) as c:
+        c.execute("DELETE FROM oauth_states WHERE expires<?",(__import__("time").time(),))
+        c.execute("INSERT INTO oauth_states VALUES(?,?,?,?)",(state,uid,verifier,__import__("time").time()+600))
+    return RedirectResponse(X.oauth_authorize_url(os.environ["X_CLIENT_ID"],redirect,state,challenge),status_code=302)
+
+@app.get("/api/accounts/x/callback")
+def x_callback(code: Optional[str]=None,state: Optional[str]=None,error: Optional[str]=None):
+    uid=current_user.get()
+    if error or not code or not state: return frontend_redirect("x_error")
+    row=q("SELECT verifier FROM oauth_states WHERE state=? AND user_id=? AND expires>?",(state,uid,__import__("time").time()))
+    if not row: return frontend_redirect("x_state_error")
+    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM oauth_states WHERE state=?",(state,))
+    try:
+        redirect=x_redirect_uri(); token=X.exchange_code(code,row[0][0],redirect)
+        access=token["access_token"]; who=X.user_me(access); cipher=token_cipher()
+        if not who.get("id") or not who.get("username"): raise RuntimeError("X did not return the authorized account identity.")
+        refresh=token.get("refresh_token",""); expires=__import__("time").time()+int(token.get("expires_in",7200))
+        with lock,sqlite3.connect(DB) as c:
+            c.execute("INSERT INTO x_accounts VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET x_user_id=excluded.x_user_id,username=excluded.username,access_enc=excluded.access_enc,refresh_enc=excluded.refresh_enc,expires=excluded.expires,created=excluded.created",
+                (uid,who["id"],who["username"],cipher.encrypt(access.encode()).decode(),cipher.encrypt(refresh.encode()).decode() if refresh else "",expires,datetime.utcnow().isoformat()))
+        return frontend_redirect("x_connected")
+    except Exception:
+        return frontend_redirect("x_error")
+
+@app.delete("/api/accounts/x")
+def disconnect_x():
+    uid=current_user.get(); row=q("SELECT refresh_enc FROM x_accounts WHERE user_id=?",(uid,))
+    if row and row[0][0]:
+        try: X.revoke_token(token_cipher().decrypt(row[0][0].encode()).decode(),os.getenv("X_CLIENT_ID",""),os.getenv("X_CLIENT_SECRET",""))
+        except Exception: pass
+    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM x_accounts WHERE user_id=?",(uid,))
+    return {"ok":True}
+
+def x_access_token(uid):
+    row=q("SELECT access_enc,refresh_enc,expires FROM x_accounts WHERE user_id=?",(uid,))
+    if not row: raise HTTPException(409,"Connect your X account first.")
+    cipher=token_cipher(); access_enc,refresh_enc,expires=row[0]
+    if expires>__import__("time").time()+90: return cipher.decrypt(access_enc.encode()).decode()
+    if not refresh_enc: raise HTTPException(401,"X authorization expired. Reconnect your account.")
+    try:
+        old_refresh=cipher.decrypt(refresh_enc.encode()).decode(); renewed=X.refresh_token(old_refresh)
+        access=renewed["access_token"]; refresh=renewed.get("refresh_token",old_refresh)
+        with lock,sqlite3.connect(DB) as c:
+            c.execute("UPDATE x_accounts SET access_enc=?,refresh_enc=?,expires=? WHERE user_id=?",
+                (cipher.encrypt(access.encode()).decode(),cipher.encrypt(refresh.encode()).decode(),__import__("time").time()+int(renewed.get("expires_in",7200)),uid))
+        return access
+    except Exception: raise HTTPException(401,"Could not refresh X authorization. Reconnect your account.")
+
+class XPublishIn(BaseModel):
+    text: Optional[str] = None
+
+@app.post("/api/publishing/x/{aid}")
+def publish_to_x(aid: str, request: XPublishIn):
+    uid=current_user.get(); asset=get("asset",aid)
+    if not asset.get("approved"): raise HTTPException(400,"Approve this asset before publishing.")
+    text=(request.text if request.text is not None else asset.get("text","")).strip()
+    if not text: raise HTTPException(400,"X posts need text.")
+    video_path=None
+    if asset.get("platform")=="reels" and asset.get("video"):
+        video_path=f"{DATA}/media/{os.path.basename(asset['video'])}"
+        if not os.path.isfile(video_path): raise HTTPException(404,"Generated Reel video file is missing.")
+    access=x_access_token(uid)
+    with lock,sqlite3.connect(DB,timeout=15) as c:
+        prior=c.execute("SELECT status FROM x_publish_jobs WHERE user_id=? AND asset_id=?",(uid,aid)).fetchone()
+        if prior and prior[0] in ("publishing","published","unknown"):
+            raise HTTPException(409,"This asset already has an X publishing attempt. Duplicate posting is blocked.")
+        c.execute("INSERT INTO x_publish_jobs(user_id,asset_id,status,post_id,url,created) VALUES(?,?,?,NULL,NULL,?) ON CONFLICT(user_id,asset_id) DO UPDATE SET status='publishing',post_id=NULL,url=NULL,created=excluded.created",
+            (uid,aid,"publishing",datetime.utcnow().isoformat()))
+    try:
+        result=X.create_post(access,text,video_path); post_id=str((result.get("data") or {}).get("id") or "")
+        if not post_id: raise RuntimeError("X did not return a post ID; the result could not be confirmed.")
+        row=q("SELECT username FROM x_accounts WHERE user_id=?",(uid,)); handle=row[0][0] if row else "i"
+        url=f"https://x.com/{handle}/status/{post_id}"; created=datetime.utcnow().isoformat()
+        record={"id":uuid.uuid4().hex[:12],"asset_id":aid,"content":text,"platform":"x","account":"@"+handle,
+            "status":"Published","demo":False,"created":created,"url":url,"post_id":post_id}
+        with lock,sqlite3.connect(DB,timeout=15) as c: c.execute("UPDATE x_publish_jobs SET status='published',post_id=?,url=?,created=? WHERE user_id=? AND asset_id=?",(post_id,url,created,uid,aid))
+        put("publish",record["id"],record); return record
+    except Exception as e:
+        with lock,sqlite3.connect(DB,timeout=15) as c: c.execute("UPDATE x_publish_jobs SET status='unknown' WHERE user_id=? AND asset_id=?",(uid,aid))
+        raise HTTPException(502,f"X did not confirm the publishing result. Duplicate retries are blocked for safety. Details: {e}")
 
 @app.get("/api/publishing/history")
 def publishing_history(): return listing("publish")
@@ -142,7 +255,7 @@ def demo_publish(aid: str, request: dict):
     asset = get("asset", aid)
     if not asset.get("approved"): raise HTTPException(400, "Approve this asset before publishing.")
     platform = request.get("platform")
-    if platform not in ("instagram", "linkedin", "wordpress"): raise HTTPException(400, "Unsupported destination.")
+    if platform not in ("instagram", "linkedin", "wordpress", "x"): raise HTTPException(400, "Unsupported destination.")
     record = {"id": uuid.uuid4().hex[:12], "asset_id": aid, "content": asset["text"], "platform": platform,
               "account": "No live account connected", "status": "DEMO — simulated", "demo": True,
               "created": datetime.utcnow().isoformat(), "url": None}
@@ -264,6 +377,37 @@ def generate_asset_images(aid: str):
             errors.append(f"Slide {index + 1}: {e}")
     if not generated and errors: raise HTTPException(502, "; ".join(errors))
     return {"generated": generated, "errors": errors, "asset": a}
+
+class ReelVideoIn(BaseModel):
+    audio_asset_id: Optional[str] = None
+
+@app.post("/api/assets/{aid}/video")
+def generate_reel_video(aid: str, request: ReelVideoIn = ReelVideoIn()):
+    asset = get("asset", aid)
+    if asset.get("platform") != "reels": raise HTTPException(400, "Video export is currently for Reel assets.")
+    if asset.get("status") == "needs_review": raise HTTPException(400, "Review and approve the updated campaign before generating its video.")
+    meta = asset.get("meta") or {}; scenes = meta.get("scenes") or []
+    if not scenes: raise HTTPException(400, "This Reel has no storyboard scenes. Regenerate the Reel script first.")
+    campaign = get("campaign", asset["campaign_id"])
+    audio_path = None; audio_asset_id = request.audio_asset_id
+    if audio_asset_id:
+        audio_asset = get("asset", audio_asset_id)
+        if audio_asset.get("platform") != "audio": raise HTTPException(400, "Choose a generated Audio Ad voiceover.")
+        if audio_asset.get("campaign_id") != asset.get("campaign_id"): raise HTTPException(400, "Choose an Audio Ad from this campaign.")
+        audio_url = audio_asset.get("audio")
+        if not audio_url: raise HTTPException(400, "Generate the Audio Ad voiceover first. Open its editor and choose Generate voiceover.")
+        audio_path = f"{DATA}/media/{os.path.basename(audio_url)}"
+        if not os.path.isfile(audio_path): raise HTTPException(404,"The Audio Ad voiceover file is missing; generate it again.")
+    filename = f"{aid}-reel-{uuid.uuid4().hex[:8]}.mp4"; path = f"{DATA}/media/{filename}"
+    try:
+        V.render_reel(campaign["ctx"].get("brandName", "BrandForge"), scenes, campaign["ctx"].get("colors", []), path, audio_path)
+    except Exception as e:
+        if os.path.exists(path): os.remove(path)
+        raise HTTPException(502, f"Could not render this Reel video: {e}")
+    asset.setdefault("video_versions", []).append({"url":f"/api/media/{filename}","created":datetime.utcnow().isoformat(),"mode":"free storyboard renderer","audio_asset_id":audio_asset_id})
+    asset["video"] = f"/api/media/{filename}"; asset["approved"] = False
+    put("asset", aid, asset, asset["campaign_id"])
+    return {"video":asset["video"],"asset":asset,"mode":"free storyboard renderer"}
 
 def ctx_of(a): return get("campaign", a["campaign_id"])
 

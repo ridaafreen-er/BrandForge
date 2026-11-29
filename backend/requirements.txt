@@ -1,3 +1,6 @@
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
 pydantic==2.9.2
+Pillow==11.3.0
+imageio-ffmpeg==0.6.0
+cryptography==45.0.7

@@ -1,6 +1,49 @@
 @tailwind base; @tailwind components; @tailwind utilities;
-html { background: #0C0F14; color: #E6EBF2; }
-body { font-family: var(--font-body), sans-serif; }
+
+html {
+  color-scheme: dark;
+  background: #0C0F14;
+  color: #E6EBF2;
+}
+
+body {
+  font-family: var(--font-body), sans-serif;
+}
+
+/* Custom scrollbars with transparent track */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.25) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.4);
+}
+
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 .btn { @apply rounded-lg px-4 py-2 text-sm font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-ember disabled:opacity-40; }
 .btn-primary { @apply btn bg-ember text-ink hover:brightness-110; }
 .btn-ghost { @apply btn border border-line text-[#E6EBF2] hover:bg-panel; }
