@@ -4,7 +4,7 @@ import Image from "next/image";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const PLATS = ["instagram", "reels", "linkedin", "x", "blog", "audio"];
-const LABEL: any = { instagram: "Instagram", reels: "Reels", linkedin: "LinkedIn", x: "X", blog: "Blog", audio: "Audio ad" };
+const LABEL: any = { instagram: "Instagram", reels: "Reels", linkedin: "LinkedIn", x: "X", blog: "Blog", audio: "Audio ad", wordpress: "WordPress.com" };
 const DEMO = { brand_name: "Brew & Bloom", product: "Cold brew coffee", audience: "College students", industry: "Cafe / Beverage", goal: "Launch our cold brew", campaign: "Cold Brew Launch",
   tone: "Playful, youthful, energetic", description: "A local cafe serving fresh, affordable coffee to busy students.", key_message: "Affordable cold brew for busy students.", avoid: "cheap", colors: "", website: "", platforms: PLATS };
 
@@ -33,14 +33,43 @@ export default function App() {
   const [demo, setDemo] = useState(false);
   const [history, setHistory] = useState<any[]>([]);
   const [accounts, setAccounts] = useState<any[]>([]);
+  const [linkedinOrganizations, setLinkedinOrganizations] = useState<any[]>([]);
+  const [wordpressSites, setWordpressSites] = useState<any[]>([]);
+  const [linkedinTarget, setLinkedinTarget] = useState("member");
+  const [selectedLinkedinOrganization, setSelectedLinkedinOrganization] = useState("");
+  const [selectedWordpressSite, setSelectedWordpressSite] = useState("");
   const [user, setUser] = useState<any>(null);
   const [authReady, setAuthReady] = useState(false);
   const poll = useRef<any>(null);
 
   useEffect(() => { J("/api/status").then(setSys).catch(() => setErr(`Can't reach the API at ${API}. Start the backend (see README).`)); }, []);
   useEffect(() => { J("/api/auth/me").then(x=>setUser(x.user)).catch(()=>{}).finally(()=>setAuthReady(true)); }, []);
-  useEffect(() => { if(user) J("/api/accounts").then((x) => setAccounts(x.accounts)).catch(() => {}); }, [user]);
-  useEffect(()=>{const status=new URLSearchParams(window.location.search).get("oauth");if(status){if(status==="x_connected"){setView("accounts");J("/api/accounts").then(x=>setAccounts(x.accounts))}else setErr("X connection did not complete. Check the X developer app settings and try again.");window.history.replaceState({},"",window.location.pathname)}},[]);
+  useEffect(() => { if(user) J("/api/accounts").then((x) => setAccounts(x.accounts)).catch((e:any) => setErr(e.message)); }, [user]);
+  useEffect(() => {
+    if (!user) return;
+    const linked = accounts.find((a:any) => a.platform === "linkedin")?.connected;
+    const wordpress = accounts.find((a:any) => a.platform === "wordpress")?.connected;
+    if (linked) J("/api/accounts/linkedin/organizations").then((x:any) => {
+      setLinkedinOrganizations(x.organizations);
+      setSelectedLinkedinOrganization((current:string) => x.organizations.some((org:any) => org.id === current) ? current : x.organizations[0]?.id || "");
+    }).catch((e:any) => setErr(e.message));
+    else setLinkedinOrganizations([]);
+    if (wordpress) J("/api/accounts/wordpress/sites").then((x:any) => {
+      setWordpressSites(x.sites);
+      setSelectedWordpressSite((current:string) => x.sites.some((site:any) => site.id === current) ? current : x.sites[0]?.id || "");
+    }).catch((e:any) => setErr(e.message));
+    else setWordpressSites([]);
+  }, [accounts,user]);
+  useEffect(()=>{
+    const status=new URLSearchParams(window.location.search).get("oauth");
+    if(!status)return;
+    const provider=status.startsWith("linkedin_")?"LinkedIn":status.startsWith("wordpress_")?"WordPress.com":"X";
+    if(status.endsWith("_connected")){
+      setView("accounts");
+      J("/api/accounts").then((x:any)=>setAccounts(x.accounts)).catch((e:any)=>setErr(e.message));
+    }else setErr(`${provider} connection failed. Check the developer app callback URL, permissions, and backend settings, then review the backend logs.`);
+    window.history.replaceState({},"",window.location.pathname);
+  },[]);
   const run = async (label: string, fn: () => Promise<void>) => { setBusy(label); setErr(""); try { await fn(); } catch (e: any) { setErr(e.message || "Something went wrong"); } setBusy(""); };
 
   const analyze = (f = form) => run("Analyzing your brand…", async () => { setBrand(await J("/api/brand/analyze", "POST", f)); setView("kit"); });
@@ -71,6 +100,18 @@ export default function App() {
   const openHistory = () => run("Loading history…", async () => { setHistory(await J("/api/publishing/history")); setView("history"); });
   const simulate = (a: any, platform: string) => run("Creating demo preview…", async () => { await J(`/api/publish/${a.id}`, "POST", { platform }); setHistory(await J("/api/publishing/history")); setView("history"); });
   const publishX = (a:any) => { if(!window.confirm("Publish this approved content to your connected X account now? X API usage credits may be charged."))return; run("Publishing to X…",async()=>{await J(`/api/publishing/x/${a.id}`,"POST",{text:a.text});setHistory(await J("/api/publishing/history"));setView("history")}); };
+  const publishLinkedin = (a:any) => {
+    const target_type=linkedinTarget;
+    const target_id=target_type==="organization"?selectedLinkedinOrganization:undefined;
+    if(target_type==="organization"&&!target_id){setErr("Select a LinkedIn organization page first.");return}
+    if(!window.confirm(`Publish this approved post to your LinkedIn ${target_type==="member"?"profile":"organization page"}?`))return;
+    run("Publishing to LinkedIn…",async()=>{await J(`/api/publishing/linkedin/${a.id}`,"POST",{text:a.text,target_type,target_id});setHistory(await J("/api/publishing/history"));setView("history")});
+  };
+  const publishWordpress = (a:any) => {
+    if(!selectedWordpressSite){setErr("Select a WordPress.com site first.");return}
+    if(!window.confirm("Publish this approved content to the selected WordPress.com site?"))return;
+    run("Publishing to WordPress.com…",async()=>{await J(`/api/publishing/wordpress/${a.id}`,"POST",{text:a.text,target_id:selectedWordpressSite,title:`${cam?.ctx?.brandName||"BrandForge"} — ${LABEL[a.platform]||"Post"}`});setHistory(await J("/api/publishing/history"));setView("history")});
+  };
   const stages = [{id:"brief", label:"Brand Brief"},{id:"kit",label:"AI Brand Kit"},{id:"plan",label:"Campaign Strategy"},{id:"gen",label:"AI Content Generation"},{id:"board",label:"Content Review"},{id:"accounts",label:"Connect Accounts"},{id:"publish",label:"Publish"},{id:"history",label:"Publishing History"}];
   const canStage = (id: string) => id === "brief" || (id === "kit" && !!brand) || (id === "plan" && !!cam) || (["gen","board","publish","history"].includes(id) && !!cam) || id === "accounts";
 
@@ -142,9 +183,9 @@ export default function App() {
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{assets.map((a) => <AssetCard key={a.id} a={a} cam={cam} onEdit={() => setEdit(a)} onRegen={() => regen(a)} onApprove={() => approveAsset(a)} onGenerateImages={() => generateImages(a)} onGenerateVideo={(audioId:string)=>generateReelVideo(a,audioId)} audioAssets={assets.filter(x=>x.platform==="audio"&&x.audio)} imageEnabled={Boolean(sys?.images)} />)}</div>
       </Section>}
 
-      {view === "accounts" && <Section title="Connected Accounts" sub="X can connect through OAuth. Other platform cards remain in setup mode."><Note>Account tokens stay on the backend encrypted. Live X posts use X API credits and require explicit confirmation for each post.</Note><div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">{["instagram","linkedin","x","wordpress"].map(p=>{const a=accounts.find((x:any)=>x.platform===p);return <div key={p} className="rounded-xl border border-line bg-panel p-5"><div className="font-display text-xl">{LABEL[p] || "WordPress"}</div><p className="my-3 text-sm text-mute">Status: {a?.connected?"Connected":"Not connected"} · Authorization: {a?.authorization||"Not granted"}</p>{a?.account_name&&<p className="mb-3 text-sm font-medium text-ok">{a.account_name}</p>}<p className="mb-3 text-xs text-mute">OAuth app: {a?.oauth_configured?"Credentials configured":"Credentials not configured"}</p>{p==="x"?<div className="flex flex-wrap gap-2"><button className="btn-ghost" disabled={!a?.authorization_available} onClick={()=>{window.location.href=`${API}/api/accounts/x/connect`}}>{a?.connected?"Reconnect X":"Connect X"}</button>{a?.connected&&<button className="btn-ghost" onClick={()=>run("Disconnecting X…",async()=>{await J("/api/accounts/x","DELETE");setAccounts(await J("/api/accounts").then(x=>x.accounts))})}>Disconnect</button>}</div>:<button className="btn-ghost" disabled>Connect Account unavailable</button>}</div>})}</div></Section>}
+      {view === "accounts" && <Section title="Connected Accounts" sub="Connect LinkedIn, WordPress.com, or X to publish approved content from BrandForge."><Note>Social account tokens are encrypted on the backend. Live publishing only occurs after you approve content and confirm each post. LinkedIn organization posting requires the necessary LinkedIn product permissions and an administrator role.</Note><div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">{["linkedin","wordpress","x","instagram"].map(p=>{const a=accounts.find((x:any)=>x.platform===p);const endpoint=p==="linkedin"?"linkedin":p==="wordpress"?"wordpress":"x";return <div key={p} className="rounded-xl border border-line bg-panel p-5"><div className="font-display text-xl">{LABEL[p] || "Instagram"}</div><p className="my-3 text-sm text-mute">Status: {a?.connected?"Connected":"Not connected"} · Authorization: {a?.authorization||"Not granted"}</p>{a?.account_name&&<p className="mb-3 text-sm font-medium text-ok">{a.account_name}</p>}<p className="mb-3 text-xs text-mute">OAuth app: {a?.oauth_configured?"Credentials configured":"Credentials not configured"}</p>{["linkedin","wordpress","x"].includes(p)?<div className="flex flex-wrap gap-2"><button className="btn-ghost" disabled={!a?.authorization_available} onClick={()=>{window.location.href=`${API}/api/accounts/${endpoint}/connect`}}>{a?.connected?`Reconnect ${LABEL[p]}`:`Connect ${LABEL[p]}`}</button>{a?.connected&&<button className="btn-ghost" onClick={()=>run(`Disconnecting ${LABEL[p]}…`,async()=>{await J(`/api/accounts/${endpoint}`,"DELETE");setAccounts(await J("/api/accounts").then(x=>x.accounts))})}>Disconnect</button>}</div>:<button className="btn-ghost" disabled>Instagram integration not available</button>}{a?.unavailable_reason&&!a?.authorization_available&&<p className="mt-3 text-xs text-mute">{a.unavailable_reason}</p>}{p==="linkedin"&&linkedinOrganizations.length>0&&<p className="mt-3 text-xs text-mute">{linkedinOrganizations.length} organization page(s) available for publishing.</p>}{p==="wordpress"&&wordpressSites.length>0&&<p className="mt-3 text-xs text-mute">{wordpressSites.length} site(s) available for publishing.</p>}</div>})}</div></Section>}
 
-      {view === "publish" && cam && <Section title="Publish" sub="Choose a destination. X can publish for real after you connect it; other destinations remain demo previews."><Note>DEMO MODE for Instagram, LinkedIn, and WordPress. Live X publishing makes an API request and can consume X credits. You’ll confirm before each post.</Note><div className="grid gap-4 md:grid-cols-2">{assets.map(a=><div key={a.id} className="rounded-xl border border-line bg-panel p-4"><h2 className="font-display text-lg">{LABEL[a.platform]}</h2><p className="my-2 line-clamp-4 whitespace-pre-wrap text-sm">{a.text}</p><p className="mb-3 text-xs text-mute">{a.approved?"Approved":"Needs approval"}</p>{["instagram","linkedin","wordpress"].map(p=><button key={p} className="btn-ghost mr-2 mt-2" disabled={!a.approved} onClick={()=>simulate(a,p)}>Preview {p} · DEMO</button>)}{accounts.find((x:any)=>x.platform==="x")?.connected?<button className="btn-primary mr-2 mt-2" disabled={!a.approved} onClick={()=>publishX(a)}>Publish on X · LIVE</button>:<button className="btn-ghost mr-2 mt-2" disabled={!a.approved} onClick={()=>simulate(a,"x")}>Preview X · DEMO</button>}</div>)}</div></Section>}
+      {view === "publish" && cam && <Section title="Publish" sub="Choose a connected destination for each approved post."><Note>LinkedIn and WordPress.com publish live when connected; Instagram remains demo-only. X publishing can consume API credits. You’ll confirm before each live post.</Note><div className="mb-4 grid gap-3 rounded-xl border border-line bg-panel p-4 md:grid-cols-2">{accounts.find((x:any)=>x.platform==="linkedin")?.connected&&<div><label className="lbl">LinkedIn destination</label><select className="inp" value={linkedinTarget} onChange={e=>setLinkedinTarget(e.target.value)}><option value="member">My LinkedIn profile</option><option value="organization">Organization page</option></select>{linkedinTarget==="organization"&&<select className="inp mt-2" value={selectedLinkedinOrganization} onChange={e=>setSelectedLinkedinOrganization(e.target.value)}><option value="">Select an organization</option>{linkedinOrganizations.map((org:any)=><option key={org.id} value={org.id}>{org.name}</option>)}</select>}</div>}{accounts.find((x:any)=>x.platform==="wordpress")?.connected&&<div><label className="lbl">WordPress.com site</label><select className="inp" value={selectedWordpressSite} onChange={e=>setSelectedWordpressSite(e.target.value)}><option value="">Select a site</option>{wordpressSites.map((site:any)=><option key={site.id} value={site.id}>{site.name}</option>)}</select></div>}</div><div className="grid gap-4 md:grid-cols-2">{assets.map(a=><div key={a.id} className="rounded-xl border border-line bg-panel p-4"><h2 className="font-display text-lg">{LABEL[a.platform]}</h2><p className="my-2 line-clamp-4 whitespace-pre-wrap text-sm">{a.text}</p><p className="mb-3 text-xs text-mute">{a.approved?"Approved":"Needs approval"}</p><button className="btn-ghost mr-2 mt-2" disabled={!a.approved} onClick={()=>simulate(a,"instagram")}>Preview Instagram · DEMO</button>{accounts.find((x:any)=>x.platform==="linkedin")?.connected?<button className="btn-primary mr-2 mt-2" disabled={!a.approved|| (linkedinTarget==="organization"&&!selectedLinkedinOrganization)} onClick={()=>publishLinkedin(a)}>Publish LinkedIn · LIVE</button>:<button className="btn-ghost mr-2 mt-2" disabled={!a.approved} onClick={()=>simulate(a,"linkedin")}>Preview LinkedIn · DEMO</button>}{accounts.find((x:any)=>x.platform==="wordpress")?.connected?<button className="btn-primary mr-2 mt-2" disabled={!a.approved||!selectedWordpressSite} onClick={()=>publishWordpress(a)}>Publish WordPress.com · LIVE</button>:<button className="btn-ghost mr-2 mt-2" disabled={!a.approved} onClick={()=>simulate(a,"wordpress")}>Preview WordPress.com · DEMO</button>}{accounts.find((x:any)=>x.platform==="x")?.connected?<button className="btn-primary mr-2 mt-2" disabled={!a.approved} onClick={()=>publishX(a)}>Publish on X · LIVE</button>:<button className="btn-ghost mr-2 mt-2" disabled={!a.approved} onClick={()=>simulate(a,"x")}>Preview X · DEMO</button>}</div>)}</div></Section>}
 
       {view === "history" && <Section title="Publishing History" sub="Demo previews are labeled and contain no fabricated live URLs."><div className="overflow-x-auto rounded-xl border border-line"><table className="w-full text-left text-sm"><thead className="bg-panel text-mute"><tr>{["Content","Platform","Account","Status","Date","Action"].map(x=><th key={x} className="p-3">{x}</th>)}</tr></thead><tbody>{history.map(h=><tr key={h.id} className="border-t border-line"><td className="p-3">{h.content?.slice(0,70)}</td><td className="p-3">{h.platform}</td><td className="p-3">{h.account}</td><td className="p-3">{h.status}</td><td className="p-3">{new Date(h.created+"Z").toLocaleString()}</td><td className="p-3">{h.url ? <a href={h.url}>View</a> : "Preview only"}</td></tr>)}{!history.length&&<tr><td className="p-4 text-mute" colSpan={6}>No publishing activity yet.</td></tr>}</tbody></table></div></Section>}
 

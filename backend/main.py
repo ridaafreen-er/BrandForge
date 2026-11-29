@@ -1,4 +1,4 @@
-import os, io, json, uuid, zipfile, sqlite3, threading, mimetypes, hashlib, hmac, secrets, re, base64
+import os, io, json, uuid, zipfile, sqlite3, threading, mimetypes, hashlib, hmac, secrets, re, base64, logging
 from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -10,6 +10,8 @@ from pydantic import BaseModel
 import agents as A
 import video as V
 import x_platform as X
+import linkedin_platform as LinkedIn
+import wordpress_platform as WordPress
 from cryptography.fernet import Fernet
 
 DATA = os.getenv("DATA_DIR", "./data"); os.makedirs(DATA + "/media", exist_ok=True)
@@ -28,6 +30,9 @@ with sqlite3.connect(DB) as c:
     c.execute("CREATE TABLE IF NOT EXISTS oauth_states(state TEXT PRIMARY KEY,user_id TEXT,verifier TEXT,expires REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS x_accounts(user_id TEXT PRIMARY KEY,x_user_id TEXT,username TEXT,access_enc TEXT,refresh_enc TEXT,expires REAL,created TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS x_publish_jobs(user_id TEXT,asset_id TEXT,status TEXT,post_id TEXT,url TEXT,created TEXT,PRIMARY KEY(user_id,asset_id))")
+    c.execute("CREATE TABLE IF NOT EXISTS social_oauth_states(state TEXT PRIMARY KEY,user_id TEXT,provider TEXT,expires REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS social_accounts(platform TEXT,user_id TEXT,account_id TEXT,account_name TEXT,access_enc TEXT,refresh_enc TEXT,expires REAL,created TEXT,PRIMARY KEY(platform,user_id))")
+    c.execute("CREATE TABLE IF NOT EXISTS social_publish_jobs(platform TEXT,user_id TEXT,asset_id TEXT,target_id TEXT,status TEXT,post_id TEXT,url TEXT,created TEXT,PRIMARY KEY(platform,user_id,asset_id,target_id))")
 def put(kind, id, data, parent=""):
     uid = current_user.get()
     if not uid: raise HTTPException(401, "Sign in required.")
@@ -127,26 +132,38 @@ def status(): return {"engine": A.engine_name(), "llm": A.provider(), "voice": b
 @app.get("/api/accounts")
 def accounts():
     providers = {
-        "instagram": ("META_APP_ID", "META_APP_SECRET"),
-        "linkedin": ("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"),
-        "x": ("X_CLIENT_ID", "X_CLIENT_SECRET"),
-        "wordpress": ("WORDPRESS_CLIENT_ID", "WORDPRESS_CLIENT_SECRET"),
+        "instagram": (("META_APP_ID", "META_APP_SECRET"), None),
+        "linkedin": (("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"), "LINKEDIN_REDIRECT_URI"),
+        "x": (("X_CLIENT_ID", "X_CLIENT_SECRET"), "X_REDIRECT_URI"),
+        "wordpress": (("WORDPRESS_CLIENT_ID", "WORDPRESS_CLIENT_SECRET"), "WORDPRESS_REDIRECT_URI"),
     }
-    configured = {p: all(os.getenv(k) for k in keys) for p, keys in providers.items()}
+    configured = {
+        p: all(os.getenv(k) for k in (keys if isinstance(keys, tuple) else (keys,)))
+        for p, (keys, _) in providers.items()
+    }
     uid=current_user.get(); xrow=q("SELECT username FROM x_accounts WHERE user_id=?",(uid,))
-    encryption_ready=bool(os.getenv("TOKEN_ENCRYPTION_KEY")); x_ready=configured["x"] and bool(os.getenv("X_REDIRECT_URI")) and encryption_ready
+    linked_row=q("SELECT account_name FROM social_accounts WHERE platform='linkedin' AND user_id=?",(uid,))
+    wordpress_row=q("SELECT account_name FROM social_accounts WHERE platform='wordpress' AND user_id=?",(uid,))
+    encryption_ready=bool(os.getenv("TOKEN_ENCRYPTION_KEY"))
+    x_ready=configured["x"] and bool(os.getenv("X_REDIRECT_URI")) and encryption_ready
+    linkedin_ready=configured["linkedin"] and bool(os.getenv("LINKEDIN_REDIRECT_URI")) and encryption_ready
+    wordpress_ready=configured["wordpress"] and bool(os.getenv("WORDPRESS_REDIRECT_URI")) and encryption_ready
+    ready={"linkedin":linkedin_ready,"x":x_ready,"wordpress":wordpress_ready}
+    rows={"linkedin":linked_row,"x":xrow,"wordpress":wordpress_row}
     result=[]
     for p in providers:
-        connected=bool(xrow) if p=="x" else False
+        row=rows.get(p)
+        connected=bool(row)
         result.append({"platform":p,"connected":connected,"authorization":"Authorized" if connected else "Not connected",
-            "account_name":("@"+xrow[0][0]) if connected else None,"oauth_configured":configured[p],
-            "authorization_available":x_ready if p=="x" else False,
-            "unavailable_reason":None if p=="x" and x_ready else ("OAuth credentials, redirect URI, or token encryption key are not configured." if p=="x" else "This provider connection is not implemented yet.")})
+            "account_name":(("@"+row[0][0]) if p=="x" else row[0][0]) if connected else None,
+            "oauth_configured":configured[p],
+            "authorization_available":ready.get(p,False),
+            "unavailable_reason":None if ready.get(p) else ("OAuth credentials, redirect URI, or token encryption key are not configured." if p in ready else "This provider connection is not implemented yet.")})
     return {"mode":"mixed","accounts":result}
 
 def token_cipher():
     key=os.getenv("TOKEN_ENCRYPTION_KEY")
-    if not key: raise HTTPException(503,"Set TOKEN_ENCRYPTION_KEY on the backend before connecting X.")
+    if not key: raise HTTPException(503,"Set TOKEN_ENCRYPTION_KEY on the backend before connecting social accounts.")
     try: return Fernet(key.encode())
     except Exception: raise HTTPException(503,"TOKEN_ENCRYPTION_KEY must be a valid Fernet key.")
 
@@ -159,6 +176,126 @@ def frontend_redirect(status):
     base=os.getenv("FRONTEND_URL") or os.getenv("CORS_ORIGINS","http://localhost:3000").split(",")[0].strip()
     from urllib.parse import urlencode
     return RedirectResponse(base.rstrip("/")+"/?"+urlencode({"oauth":status}),status_code=303)
+
+def social_redirect_uri(provider):
+    value=os.getenv(f"{provider.upper()}_REDIRECT_URI")
+    if not value: raise HTTPException(503,f"Set {provider.upper()}_REDIRECT_URI on the backend.")
+    return value
+
+def start_social_oauth(provider, authorization_url):
+    state=secrets.token_urlsafe(32); uid=current_user.get()
+    with lock,sqlite3.connect(DB) as c:
+        c.execute("DELETE FROM social_oauth_states WHERE expires<?",(__import__("time").time(),))
+        c.execute("INSERT INTO social_oauth_states VALUES(?,?,?,?)",(state,uid,provider,__import__("time").time()+600))
+    return RedirectResponse(authorization_url(state),status_code=302)
+
+def consume_social_oauth_state(provider,state):
+    uid=current_user.get()
+    row=q("SELECT state FROM social_oauth_states WHERE state=? AND user_id=? AND provider=? AND expires>?",(state,uid,provider,__import__("time").time()))
+    if not row: return False
+    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM social_oauth_states WHERE state=?",(state,))
+    return True
+
+def save_social_account(platform,uid,account_id,account_name,token):
+    cipher=token_cipher()
+    expires=__import__("time").time()+int(token["expires_in"]) if token.get("expires_in") else 0
+    refresh=token.get("refresh_token","")
+    with lock,sqlite3.connect(DB) as c:
+        c.execute("INSERT INTO social_accounts VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(platform,user_id) DO UPDATE SET account_id=excluded.account_id,account_name=excluded.account_name,access_enc=excluded.access_enc,refresh_enc=excluded.refresh_enc,expires=excluded.expires,created=excluded.created",
+            (platform,uid,str(account_id),account_name,cipher.encrypt(token["access_token"].encode()).decode(),
+             cipher.encrypt(refresh.encode()).decode() if refresh else "",expires,datetime.utcnow().isoformat()))
+
+def social_access_token(platform,uid):
+    row=q("SELECT access_enc,refresh_enc,expires FROM social_accounts WHERE platform=? AND user_id=?",(platform,uid))
+    if not row: raise HTTPException(409,f"Connect your {platform.title()} account first.")
+    access_enc,refresh_enc,expires=row[0]
+    if not expires or expires>__import__("time").time()+90:
+        return token_cipher().decrypt(access_enc.encode()).decode()
+    if platform=="linkedin" and refresh_enc:
+        try:
+            refresh=token_cipher().decrypt(refresh_enc.encode()).decode()
+            renewed=LinkedIn.refresh_token(refresh)
+            renewed.setdefault("refresh_token",refresh)
+            save_social_account(platform,uid,
+                q("SELECT account_id FROM social_accounts WHERE platform=? AND user_id=?",(platform,uid))[0][0],
+                q("SELECT account_name FROM social_accounts WHERE platform=? AND user_id=?",(platform,uid))[0][0],
+                renewed)
+            return renewed["access_token"]
+        except Exception as error:
+            logging.exception("LinkedIn token refresh failed")
+            raise HTTPException(401,"LinkedIn authorization expired. Reconnect your account.") from error
+    raise HTTPException(401,f"{platform.title()} authorization expired. Reconnect your account.")
+
+@app.get("/api/accounts/linkedin/connect")
+def connect_linkedin():
+    if not all(os.getenv(k) for k in ("LINKEDIN_CLIENT_ID","LINKEDIN_CLIENT_SECRET")):
+        raise HTTPException(503,"Set LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET on the backend.")
+    token_cipher(); redirect=social_redirect_uri("linkedin")
+    return start_social_oauth("linkedin",lambda state: LinkedIn.authorization_url(os.environ["LINKEDIN_CLIENT_ID"],redirect,state))
+
+@app.get("/api/accounts/linkedin/callback")
+def linkedin_callback(code: Optional[str]=None,state: Optional[str]=None,error: Optional[str]=None):
+    if error or not code or not state: return frontend_redirect("linkedin_error")
+    if not consume_social_oauth_state("linkedin",state): return frontend_redirect("linkedin_state_error")
+    try:
+        token=LinkedIn.exchange_code(code,social_redirect_uri("linkedin"))
+        member=LinkedIn.member_info(token["access_token"])
+        if not member.get("sub"): raise RuntimeError("LinkedIn did not return the authorized member identity.")
+        name=member.get("name") or member.get("given_name") or str(member["sub"])
+        save_social_account("linkedin",current_user.get(),member["sub"],name,token)
+        return frontend_redirect("linkedin_connected")
+    except Exception as error:
+        logging.exception("LinkedIn OAuth callback failed")
+        return frontend_redirect("linkedin_error")
+
+@app.get("/api/accounts/linkedin/organizations")
+def linkedin_organizations():
+    access=social_access_token("linkedin",current_user.get())
+    try: return {"organizations":LinkedIn.organizations(access)}
+    except Exception as error:
+        raise HTTPException(502,f"Could not load LinkedIn organization pages: {error}") from error
+
+@app.delete("/api/accounts/linkedin")
+def disconnect_linkedin():
+    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM social_accounts WHERE platform='linkedin' AND user_id=?",(current_user.get(),))
+    return {"ok":True}
+
+@app.get("/api/accounts/wordpress/connect")
+def connect_wordpress():
+    if not all(os.getenv(k) for k in ("WORDPRESS_CLIENT_ID","WORDPRESS_CLIENT_SECRET")):
+        raise HTTPException(503,"Set WORDPRESS_CLIENT_ID and WORDPRESS_CLIENT_SECRET on the backend.")
+    token_cipher(); redirect=social_redirect_uri("wordpress")
+    return start_social_oauth("wordpress",lambda state: WordPress.authorization_url(os.environ["WORDPRESS_CLIENT_ID"],redirect,state))
+
+@app.get("/api/accounts/wordpress/callback")
+def wordpress_callback(code: Optional[str]=None,state: Optional[str]=None,error: Optional[str]=None):
+    if error or not code or not state: return frontend_redirect("wordpress_error")
+    if not consume_social_oauth_state("wordpress",state): return frontend_redirect("wordpress_state_error")
+    try:
+        token=WordPress.exchange_code(code,social_redirect_uri("wordpress"))
+        access=token.get("access_token")
+        if not access: raise RuntimeError("WordPress.com did not return an access token.")
+        account=WordPress.user_info(access)
+        account_id=account.get("ID") or token.get("user_id")
+        if not account_id: raise RuntimeError("WordPress.com did not return the authorized account identity.")
+        name=account.get("username") or account.get("display_name") or str(account_id)
+        save_social_account("wordpress",current_user.get(),account_id,name,token)
+        return frontend_redirect("wordpress_connected")
+    except Exception as error:
+        logging.exception("WordPress.com OAuth callback failed")
+        return frontend_redirect("wordpress_error")
+
+@app.get("/api/accounts/wordpress/sites")
+def wordpress_sites():
+    access=social_access_token("wordpress",current_user.get())
+    try: return {"sites":WordPress.sites(access)}
+    except Exception as error:
+        raise HTTPException(502,f"Could not load WordPress.com sites: {error}") from error
+
+@app.delete("/api/accounts/wordpress")
+def disconnect_wordpress():
+    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM social_accounts WHERE platform='wordpress' AND user_id=?",(current_user.get(),))
+    return {"ok":True}
 
 @app.get("/api/accounts/x/connect")
 def connect_x():
@@ -249,6 +386,90 @@ def publish_to_x(aid: str, request: XPublishIn):
 
 @app.get("/api/publishing/history")
 def publishing_history(): return listing("publish")
+
+class SocialPublishIn(BaseModel):
+    text: Optional[str] = None
+    title: Optional[str] = None
+    target_type: Optional[str] = None
+    target_id: Optional[str] = None
+
+def begin_social_publish(platform,uid,aid,target_id):
+    now=datetime.utcnow().isoformat()
+    with lock,sqlite3.connect(DB,timeout=15) as c:
+        prior=c.execute("SELECT status FROM social_publish_jobs WHERE platform=? AND user_id=? AND asset_id=? AND target_id=?",(platform,uid,aid,target_id)).fetchone()
+        if prior and prior[0] in ("publishing","published","unknown"):
+            raise HTTPException(409,"This content already has a publishing attempt for that destination. Duplicate publishing is blocked.")
+        c.execute("INSERT INTO social_publish_jobs VALUES(?,?,?,?,?,NULL,NULL,?) ON CONFLICT(platform,user_id,asset_id,target_id) DO UPDATE SET status='publishing',post_id=NULL,url=NULL,created=excluded.created",
+            (platform,uid,aid,target_id,"publishing",now))
+
+def save_social_publish(platform,uid,aid,target_id,post_id,url,account,content):
+    created=datetime.utcnow().isoformat()
+    record={"id":uuid.uuid4().hex[:12],"asset_id":aid,"content":content,"platform":platform,
+        "account":account,"status":"Published","demo":False,"created":created,"url":url,"post_id":post_id}
+    with lock,sqlite3.connect(DB,timeout=15) as c:
+        c.execute("UPDATE social_publish_jobs SET status='published',post_id=?,url=?,created=? WHERE platform=? AND user_id=? AND asset_id=? AND target_id=?",
+            (post_id,url,created,platform,uid,aid,target_id))
+    put("publish",record["id"],record)
+    return record
+
+def fail_social_publish(platform,uid,aid,target_id,error):
+    with lock,sqlite3.connect(DB,timeout=15) as c:
+        c.execute("UPDATE social_publish_jobs SET status='unknown' WHERE platform=? AND user_id=? AND asset_id=? AND target_id=?",
+            (platform,uid,aid,target_id))
+    logging.error("%s publishing failed",platform.title(),exc_info=(type(error),error,error.__traceback__))
+    raise HTTPException(502,f"{platform.title()} did not confirm the publishing result. Duplicate retries are blocked for safety. Details: {error}") from error
+
+@app.post("/api/publishing/linkedin/{aid}")
+def publish_to_linkedin(aid: str, request: SocialPublishIn):
+    uid=current_user.get(); asset=get("asset",aid)
+    if not asset.get("approved"): raise HTTPException(400,"Approve this asset before publishing.")
+    text=(request.text if request.text is not None else asset.get("text","")).strip()
+    if not text: raise HTTPException(400,"LinkedIn posts need text.")
+    if request.target_type not in ("member","organization"):
+        raise HTTPException(400,"Choose a LinkedIn profile or organization page.")
+    account=q("SELECT account_id,account_name FROM social_accounts WHERE platform='linkedin' AND user_id=?",(uid,))
+    if not account: raise HTTPException(409,"Connect your LinkedIn account first.")
+    access=social_access_token("linkedin",uid)
+    if request.target_type=="member":
+        target_id=f"urn:li:person:{account[0][0]}"
+        account_name=account[0][1]
+    else:
+        if not request.target_id: raise HTTPException(400,"Choose an organization page.")
+        try: organizations_=LinkedIn.organizations(access)
+        except Exception as error: raise HTTPException(502,f"Could not verify LinkedIn organization access: {error}") from error
+        matching=next((org for org in organizations_ if org["id"]==request.target_id),None)
+        if not matching: raise HTTPException(403,"Your LinkedIn account is not an administrator of that organization.")
+        target_id=matching["id"]; account_name=matching["name"]
+    begin_social_publish("linkedin",uid,aid,target_id)
+    try:
+        post_id=LinkedIn.create_post(access,target_id,text)
+        url="https://www.linkedin.com/feed/update/"+post_id
+        return save_social_publish("linkedin",uid,aid,target_id,post_id,url,account_name,text)
+    except Exception as error:
+        fail_social_publish("linkedin",uid,aid,target_id,error)
+
+@app.post("/api/publishing/wordpress/{aid}")
+def publish_to_wordpress(aid: str, request: SocialPublishIn):
+    uid=current_user.get(); asset=get("asset",aid)
+    if not asset.get("approved"): raise HTTPException(400,"Approve this asset before publishing.")
+    text=(request.text if request.text is not None else asset.get("text","")).strip()
+    if not text: raise HTTPException(400,"WordPress posts need content.")
+    if not request.target_id: raise HTTPException(400,"Choose a WordPress.com site.")
+    account=q("SELECT account_name FROM social_accounts WHERE platform='wordpress' AND user_id=?",(uid,))
+    if not account: raise HTTPException(409,"Connect your WordPress.com account first.")
+    title=(request.title or f"{asset.get('platform','BrandForge').title()} — BrandForge").strip()
+    if not title: raise HTTPException(400,"WordPress posts need a title.")
+    access=social_access_token("wordpress",uid)
+    try: sites_=WordPress.sites(access)
+    except Exception as error: raise HTTPException(502,f"Could not verify WordPress.com site access: {error}") from error
+    site=next((item for item in sites_ if item["id"]==request.target_id),None)
+    if not site: raise HTTPException(403,"That site is not available to your WordPress.com account.")
+    begin_social_publish("wordpress",uid,aid,site["id"])
+    try:
+        post_id,url=WordPress.publish_post(access,site["id"],title,text)
+        return save_social_publish("wordpress",uid,aid,site["id"],post_id,url,site["name"],text)
+    except Exception as error:
+        fail_social_publish("wordpress",uid,aid,site["id"],error)
 
 @app.post("/api/publish/{aid}")
 def demo_publish(aid: str, request: dict):
