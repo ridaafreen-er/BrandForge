@@ -3,7 +3,7 @@ import subprocess
 import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFont
 
-WIDTH, HEIGHT, FPS = 540, 960, 15
+WIDTH, HEIGHT, FPS = 540, 960, 24  # Instagram Reels require 23-60 FPS
 
 def _font(size):
     candidates = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", r"C:\Windows\Fonts\arial.ttf", "arial.ttf"]
@@ -32,7 +32,7 @@ def _safe(text,font):
     try: font.getbbox(text); return text
     except UnicodeEncodeError: return text.encode("ascii","replace").decode("ascii")
 
-def _frame(brand, scene, index, count, palette, frame_no, total_frames):
+def _scene_base(brand, scene, index, count, palette):
     base=_color(palette[index % len(palette)] if palette else None,(20,25,34))
     top=tuple(min(255,int(c*0.62)) for c in base)
     im=Image.new("RGB",(WIDTH,HEIGHT)); d=ImageDraw.Draw(im,"RGBA")
@@ -53,16 +53,20 @@ def _frame(brand, scene, index, count, palette, frame_no, total_frames):
     d.rounded_rectangle((64,540,WIDTH-64,742),radius=18,fill=(7,10,15,112))
     for n,line in enumerate(_lines(d,_safe(caption,body_font),body_font,WIDTH-150)[:5]):
         d.text((84,570+n*32),line,font=body_font,fill=(238,242,248,255))
-    # Scene progress indicator and subtle animated sweep make the exported file a real video.
     d.rounded_rectangle((64,HEIGHT-105,WIDTH-64,HEIGHT-96),radius=5,fill=(255,255,255,65))
+    footer_font=_font(12); d.text((64,HEIGHT-80),"BRANDFORGE  -  MADE FOR YOUR BRAND",font=footer_font,fill=(255,255,255,180))
+    return im
+
+def _frame(base, index, count, frame_no, total_frames):
+    # The animated progress bar is the only per-frame change, so each scene's background is drawn once.
+    im=base.copy(); d=ImageDraw.Draw(im,"RGBA")
     progress=(index+min(1,frame_no/max(1,total_frames-1)))/count
     d.rounded_rectangle((64,HEIGHT-105,64+int((WIDTH-128)*progress),HEIGHT-96),radius=5,fill=(255,176,32,255))
-    footer_font=_font(12); d.text((64,HEIGHT-80),"BRANDFORGE  -  MADE FOR YOUR BRAND",font=footer_font,fill=(255,255,255,180))
     return im
 
 def render_reel(brand, scenes, palette, path, audio_path=None):
     if not scenes: raise ValueError("The Reel storyboard has no scenes.")
-    scenes=scenes[:6]; frames_per_scene=60
+    scenes=scenes[:6]; frames_per_scene=FPS*4  # 4 seconds per scene
     exe=imageio_ffmpeg.get_ffmpeg_exe()
     command=[exe,"-y","-f","rawvideo","-pix_fmt","rgb24","-s",f"{WIDTH}x{HEIGHT}","-r",str(FPS),"-i","-"]
     if audio_path:
@@ -72,8 +76,9 @@ def render_reel(brand, scenes, palette, path, audio_path=None):
     proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
     try:
         for i,scene in enumerate(scenes):
+            base=_scene_base(brand,scene,i,len(scenes),palette)
             for frame_no in range(frames_per_scene):
-                frame=_frame(brand,scene,i,len(scenes),palette,frame_no,frames_per_scene)
+                frame=_frame(base,i,len(scenes),frame_no,frames_per_scene)
                 proc.stdin.write(frame.tobytes())
         proc.stdin.close(); error=proc.stderr.read().decode("utf-8","replace"); code=proc.wait()
         if code: raise RuntimeError(error[-1200:] or "Video encoder failed.")
@@ -81,3 +86,12 @@ def render_reel(brand, scenes, palette, path, audio_path=None):
         if proc.poll() is None: proc.kill()
         raise
     return path
+
+def replace_audio(video_path, audio_path, out_path):
+    """Swap a video's soundtrack for a voiceover (used to put the Audio Ad voice on an AI video)."""
+    exe=imageio_ffmpeg.get_ffmpeg_exe()
+    proc=subprocess.run([exe,"-y","-i",video_path,"-i",audio_path,"-map","0:v:0","-map","1:a:0","-c:v","copy",
+                         "-c:a","aac","-b:a","128k","-ar","48000","-shortest","-movflags","+faststart",out_path],
+                        stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    if proc.returncode: raise RuntimeError(proc.stderr.decode("utf-8","replace")[-1200:] or "Audio mixing failed.")
+    return out_path

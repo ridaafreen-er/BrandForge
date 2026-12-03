@@ -115,7 +115,7 @@ export default function App() {
   useEffect(()=>{
     const status=new URLSearchParams(window.location.search).get("oauth");
     if(!status)return;
-    const provider=status.startsWith("linkedin_")?"LinkedIn":status.startsWith("wordpress_")?"WordPress.com":"X";
+    const provider=status.startsWith("linkedin_")?"LinkedIn":status.startsWith("wordpress_")?"WordPress.com":status.startsWith("instagram_")?"Instagram":"X";
     if(status.endsWith("_connected")){
       setView("accounts");
       J("/api/accounts").then((x:any)=>setAccounts(x.accounts)).catch((e:any)=>setErr(e.message));
@@ -154,7 +154,10 @@ export default function App() {
     await refresh();
     if (result.errors?.length) setErr(`${result.generated} images generated. ${result.errors.join("; ")}`);
   });
-  const generateReelVideo = (a:any,audioAssetId="") => run("Rendering your Reel video…", async()=>{await J(`/api/assets/${a.id}/video`,"POST",{audio_asset_id:audioAssetId||null});await refresh();});
+  const generateReelVideo = (a:any,audioAssetId="",mode="storyboard") => {
+    if(mode==="ai"&&!window.confirm("Generate an AI video with Gemini? This is billed to your Gemini API key (about $0.07 per second of 720p video) and can take a few minutes."))return;
+    run(mode==="ai"?"Generating AI video. This can take a few minutes…":"Rendering your Reel video…", async()=>{await J(`/api/assets/${a.id}/video`,"POST",{audio_asset_id:audioAssetId||null,mode});await refresh();});
+  };
   const report = () => assets.map((a) => `=== ${LABEL[a.platform]} (${a.critic?.overall}/10) ===\n${a.text}`).join("\n\n");
   const doExport = () => run("Building export…", async () => {
     const r = await api(`/api/export/${cam.id}`, "POST"); const u = URL.createObjectURL(await r.blob());
@@ -169,6 +172,12 @@ export default function App() {
     if(target_type==="organization"&&!target_id){setErr("Select a LinkedIn organization page first.");return}
     if(!window.confirm(`Publish this approved post to your LinkedIn ${target_type==="member"?"profile":"organization page"}?`))return;
     run("Publishing to LinkedIn…",async()=>{await J(`/api/publishing/linkedin/${a.id}`,"POST",{text:a.text,target_type,target_id});setHistory(await J("/api/publishing/history"));setView("history")});
+  };
+  const hasMedia = (a:any) => Boolean(a.video || (a.meta?.slides||[]).some((s:any)=>s.image));
+  const publishInstagram = (a:any) => {
+    if(!hasMedia(a)){setErr("Instagram needs an image or video. Generate the carousel images or render the Reel video first.");return}
+    if(!window.confirm(`Publish this approved ${a.video?"Reel":"post"} to your Instagram account now?`))return;
+    run("Publishing to Instagram. Video can take a minute to process…",async()=>{await J(`/api/publishing/instagram/${a.id}`,"POST",{});setHistory(await J("/api/publishing/history"));setView("history")});
   };
   const publishWordpress = (a:any) => {
     if(!selectedWordpressSite){setErr("Select a WordPress.com site first.");return}
@@ -378,7 +387,7 @@ export default function App() {
               <Stat label="Approved" value={`${approvedN}/${assets.length}`} bar={assets.length ? approvedN / assets.length : 0} />
               <Stat label="Average brand fit" value={assets.filter((a) => a.critic).length ? (assets.reduce((s, a) => s + (a.critic?.overall || 0), 0) / assets.filter((a) => a.critic).length).toFixed(1) : "–"} />
             </div>
-            <div className="grid gap-5 md:grid-cols-2 2xl:grid-cols-3">{assets.map((a) => <AssetCard key={a.id} a={a} cam={cam} onEdit={() => setEdit(a)} onRegen={() => regen(a)} onApprove={() => approveAsset(a)} onGenerateImages={() => generateImages(a)} onGenerateVideo={(audioId:string)=>generateReelVideo(a,audioId)} audioAssets={assets.filter(x=>x.platform==="audio"&&x.audio)} imageEnabled={Boolean(sys?.images)} />)}</div>
+            <div className="grid gap-5 md:grid-cols-2 2xl:grid-cols-3">{assets.map((a) => <AssetCard key={a.id} a={a} cam={cam} onEdit={() => setEdit(a)} onRegen={() => regen(a)} onApprove={() => approveAsset(a)} onGenerateImages={() => generateImages(a)} onGenerateVideo={(audioId:string,mode:string)=>generateReelVideo(a,audioId,mode)} aiVideo={Boolean(sys?.ai_video)} audioAssets={assets.filter(x=>x.platform==="audio"&&x.audio)} imageEnabled={Boolean(sys?.images)} />)}</div>
             <ActionBar back={["Back to strategy", () => setView("plan")]}>
               <button className="btn-text" onClick={() => navigator.clipboard.writeText(report())}>Copy all text</button>
               <button className="btn-ghost" onClick={doExport}>Download .zip</button>
@@ -405,18 +414,19 @@ export default function App() {
                 {connected("linkedin") ? <button className="btn-primary" disabled={linkedinTarget==="organization"&&!selectedLinkedinOrganization} onClick={()=>publishLinkedin(a)}>Publish to LinkedIn</button> : <button className="btn-ghost" onClick={()=>simulate(a,"linkedin")}>Preview LinkedIn</button>}
                 {connected("wordpress") ? <button className="btn-primary" disabled={!selectedWordpressSite} onClick={()=>publishWordpress(a)}>Publish to WordPress</button> : <button className="btn-ghost" onClick={()=>simulate(a,"wordpress")}>Preview WordPress</button>}
                 {connected("x") ? <button className="btn-primary" onClick={()=>publishX(a)}>Publish to X</button> : <button className="btn-ghost" onClick={()=>simulate(a,"x")}>Preview X</button>}
-                <button className="btn-ghost" onClick={()=>simulate(a,"instagram")}>Preview Instagram</button>
+                {connected("instagram") && ["instagram","reels"].includes(a.platform) ? <button className="btn-primary" disabled={!hasMedia(a)} title={hasMedia(a)?undefined:"Generate images or render the video first"} onClick={()=>publishInstagram(a)}>Publish to Instagram</button> : <button className="btn-ghost" onClick={()=>simulate(a,"instagram")}>Preview Instagram</button>}
               </div>}
             </li>)}</ul>
             <ActionBar back={["Back to review", () => setView("board")]}><button className="btn-ghost" onClick={openHistory}>View history</button></ActionBar>
           </Page>}
 
           {view === "accounts" && <Page title="Accounts" lead="Connect the places you publish to. Tokens are encrypted on the server, and nothing posts without your confirmation.">
-            <div className="grid gap-4 md:grid-cols-2">{["linkedin","wordpress","x","instagram"].map(p=>{const a=accounts.find((x:any)=>x.platform===p);const live=["linkedin","wordpress","x"].includes(p);
+            <div className="grid gap-4 md:grid-cols-2">{["linkedin","wordpress","x","instagram"].map(p=>{const a=accounts.find((x:any)=>x.platform===p);const live=true;
               return <div key={p} className="panel flex flex-col p-6">
-                <div className="flex items-start justify-between gap-3"><div><h2 className="font-display text-lg font-semibold">{LABEL[p] || "Instagram"}</h2>{a?.account_name && <p className="text-sm">Signed in as <b>{a.account_name}</b></p>}</div><span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ${a?.connected ? "bg-ok/10 text-ok" : "bg-paper text-mute"}`}>{a?.connected ? "Connected" : live ? "Not connected" : "Coming later"}</span></div>
-                <p className="mt-3 text-sm text-mute">{!live ? "Publishing to Instagram isn't available yet. You can still create previews." : p === "linkedin" ? "Posts to your profile, or to organization pages you administer." : p === "wordpress" ? "Posts to a WordPress.com site you choose." : "Posts text and Reel videos. May use X API credits."}</p>
+                <div className="flex items-start justify-between gap-3"><div><h2 className="font-display text-lg font-semibold">{LABEL[p] || "Instagram"}</h2>{a?.account_name && <p className="text-sm">Signed in as <b>{a.account_name}</b></p>}</div><span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ${a?.connected ? "bg-ok/10 text-ok" : "bg-paper text-mute"}`}>{a?.connected ? "Connected" : "Not connected"}</span></div>
+                <p className="mt-3 text-sm text-mute">{p === "instagram" ? "Posts carousels and Reels to an Instagram professional (business or creator) account." : p === "linkedin" ? "Posts to your profile, or to organization pages you administer." : p === "wordpress" ? "Posts to a WordPress.com site you choose." : "Posts text and Reel videos. May use X API credits."}</p>
                 {live && a?.unavailable_reason && !a?.authorization_available && <p className="mt-3 rounded-lg bg-paper px-3 py-2 text-xs text-mute">Setup needed on the server: {a.unavailable_reason}</p>}
+                {a?.publish_note && <p className="mt-3 rounded-lg bg-paper px-3 py-2 text-xs text-mute">{a.publish_note}</p>}
                 {p==="linkedin"&&linkedinOrganizations.length>0&&<p className="mt-2 text-xs text-mute">{linkedinOrganizations.length} organization page(s) available.</p>}
                 {p==="wordpress"&&wordpressSites.length>0&&<p className="mt-2 text-xs text-mute">{wordpressSites.length} site(s) available.</p>}
                 {live && <div className="mt-auto flex gap-2 pt-5">{a?.connected&&<button className="btn-text" onClick={()=>run(`Disconnecting ${LABEL[p]}…`,async()=>{await J(`/api/accounts/${p}`,"DELETE");setAccounts(await J("/api/accounts").then(x=>x.accounts))})}>Disconnect</button>}<button className={`ml-auto ${a?.connected ? "btn-ghost" : "btn-dark"}`} disabled={!a?.authorization_available} onClick={()=>{window.location.href=`${API}/api/accounts/${p}/connect`}}>{a?.connected?"Reconnect":`Connect ${LABEL[p]}`}</button></div>}
@@ -597,15 +607,15 @@ function Visual({ a, cam }: any) {
   </div>;
 }
 
-function AssetCard({ a, cam, onEdit, onRegen, onApprove, onGenerateImages, onGenerateVideo, audioAssets=[], imageEnabled }: any) {
+function AssetCard({ a, cam, onEdit, onRegen, onApprove, onGenerateImages, onGenerateVideo, audioAssets=[], imageEnabled, aiVideo }: any) {
   const [open, setOpen] = useState(false);
   const [audioId,setAudioId]=useState("");
   const sc = a.critic?.overall ?? 0;
   return <article className={`relative flex flex-col rounded-2xl border bg-card p-5 ${a.approved ? "border-ok/60" : "border-rule"}`}>
     {a.approved && <span className="absolute -top-3 right-5 rotate-2 rounded-md bg-mark px-2.5 py-1 text-xs font-bold text-mark-ink shadow-sm">Approved</span>}
     <div className="mb-4 flex items-start justify-between gap-3"><div><h2 className="font-display text-base font-semibold">{LABEL[a.platform]}</h2><p className="text-xs text-mute">{a.format}, {a.ratio}</p></div>{a.critic && <Score s={sc} />}</div>
-    {a.platform==="reels"&&a.video?<div className="mb-4"><video controls playsInline crossOrigin="use-credentials" className="w-full rounded-xl bg-black" src={`${API}${a.video}`} /><div className="mt-2 flex items-center justify-between text-xs"><span className="text-mute">{a.video_versions?.at(-1)?.audio_asset_id?"With voiceover":"No voiceover"}</span><a className="font-semibold text-ultra hover:underline" href={`${API}${a.video}`} download={`${cam.ctx.brandName}-reel.mp4`}>Download MP4</a></div></div>:<Visual a={a} cam={cam} />}
-    {a.platform==="reels"&&<div className="mb-4 rounded-xl bg-paper p-3"><label className="mb-1 block text-xs font-medium" htmlFor={`reel-audio-${a.id}`}>Voiceover for the video</label><select id={`reel-audio-${a.id}`} className="inp mb-2 py-2 text-sm" value={audioId} onChange={e=>setAudioId(e.target.value)}><option value="">No voiceover</option>{audioAssets.map((x:any)=><option key={x.id} value={x.id}>Audio ad voiceover</option>)}</select><button className="btn-ghost w-full" onClick={()=>onGenerateVideo(audioId)} disabled={a.status==="needs_review"}>{a.video?"Render a new video":"Render video"}</button>{!audioAssets.length&&<p className="mt-2 text-[11px] text-mute">To add a voiceover, generate one from the Audio ad editor first (needs a Gemini key).</p>}</div>}
+    {a.platform==="reels"&&a.video?<div className="mb-4"><video controls playsInline crossOrigin="use-credentials" className="w-full rounded-xl bg-black" src={`${API}${a.video}`} /><div className="mt-2 flex items-center justify-between text-xs"><span className="text-mute">{a.video_versions?.at(-1)?.mode?.startsWith("ai")?"AI video":"Slideshow"}, {a.video_versions?.at(-1)?.audio_asset_id?"with voiceover":"no voiceover"}</span><a className="font-semibold text-ultra hover:underline" href={`${API}${a.video}`} download={`${cam.ctx.brandName}-reel.mp4`}>Download MP4</a></div></div>:<Visual a={a} cam={cam} />}
+    {a.platform==="reels"&&<div className="mb-4 rounded-xl bg-paper p-3"><label className="mb-1 block text-xs font-medium" htmlFor={`reel-audio-${a.id}`}>Voiceover for the video</label><select id={`reel-audio-${a.id}`} className="inp mb-2 py-2 text-sm" value={audioId} onChange={e=>setAudioId(e.target.value)}><option value="">No voiceover</option>{audioAssets.map((x:any)=><option key={x.id} value={x.id}>Audio ad voiceover</option>)}</select><div className="grid gap-2 sm:grid-cols-2"><button className="btn-ghost" onClick={()=>onGenerateVideo(audioId,"storyboard")} disabled={a.status==="needs_review"} title="Free animated slideshow made from the script">Slideshow video</button><button className="btn-dark" onClick={()=>onGenerateVideo(audioId,"ai")} disabled={a.status==="needs_review"||!aiVideo} title={aiVideo?"Real AI-generated footage from the script (paid)":"Needs a Gemini key on the backend"}>AI video</button></div>{!aiVideo&&<p className="mt-2 text-[11px] text-mute">AI video needs a Gemini key on the backend.</p>}{!audioAssets.length&&<p className="mt-2 text-[11px] text-mute">To add a voiceover, generate one from the Audio ad editor first (needs a Gemini key).</p>}</div>}
     {a.platform === "instagram" && <div className="mb-4"><button className="btn-ghost w-full" onClick={onGenerateImages} disabled={!imageEnabled}>Generate carousel images</button>{!imageEnabled && <p className="mt-1 text-[11px] text-mute">Needs a Gemini key on the backend.</p>}</div>}
     <p className={`whitespace-pre-wrap text-[15px] leading-relaxed ${open ? "" : "line-clamp-6"}`}>{a.text}</p>
     <button className="mt-1 self-start text-sm font-medium text-ultra hover:underline" onClick={() => setOpen(!open)}>{open ? "Show less" : "Read all"}</button>

@@ -12,6 +12,7 @@ import video as V
 import x_platform as X
 import linkedin_platform as LinkedIn
 import wordpress_platform as WordPress
+import instagram_platform as Instagram
 from cryptography.fernet import Fernet
 
 DATA = os.getenv("DATA_DIR", "./data"); os.makedirs(DATA + "/media", exist_ok=True)
@@ -127,12 +128,13 @@ class Brief(BaseModel):
     platforms: list[str] = A.PLATFORMS; logo: str = ""; product_image: str = ""
 
 @app.get("/api/status")
-def status(): return {"engine": A.engine_name(), "llm": A.provider(), "voice": bool(os.getenv("GEMINI_API_KEY")), "images": bool(os.getenv("GEMINI_API_KEY")), "video": True, "video_mode": "free_storyboard_renderer"}
+def status(): return {"engine": A.engine_name(), "llm": A.provider(), "voice": bool(os.getenv("GEMINI_API_KEY")), "images": bool(os.getenv("GEMINI_API_KEY")), "video": True, "video_mode": "free_storyboard_renderer",
+    "ai_video": bool(os.getenv("GEMINI_API_KEY")), "ai_video_model": os.getenv("GEMINI_VIDEO_MODEL", A.VIDEO_MODEL_DEFAULT), "public_media": bool(os.getenv("PUBLIC_BASE_URL"))}
 
 @app.get("/api/accounts")
 def accounts():
     providers = {
-        "instagram": (("META_APP_ID", "META_APP_SECRET"), None),
+        "instagram": (("INSTAGRAM_CLIENT_ID", "INSTAGRAM_CLIENT_SECRET"), "INSTAGRAM_REDIRECT_URI"),
         "linkedin": (("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"), "LINKEDIN_REDIRECT_URI"),
         "x": (("X_CLIENT_ID", "X_CLIENT_SECRET"), "X_REDIRECT_URI"),
         "wordpress": (("WORDPRESS_CLIENT_ID", "WORDPRESS_CLIENT_SECRET"), "WORDPRESS_REDIRECT_URI"),
@@ -144,22 +146,25 @@ def accounts():
     uid=current_user.get(); xrow=q("SELECT username FROM x_accounts WHERE user_id=?",(uid,))
     linked_row=q("SELECT account_name FROM social_accounts WHERE platform='linkedin' AND user_id=?",(uid,))
     wordpress_row=q("SELECT account_name FROM social_accounts WHERE platform='wordpress' AND user_id=?",(uid,))
+    instagram_row=q("SELECT account_name FROM social_accounts WHERE platform='instagram' AND user_id=?",(uid,))
     encryption_ready=bool(os.getenv("TOKEN_ENCRYPTION_KEY"))
     x_ready=configured["x"] and bool(os.getenv("X_REDIRECT_URI")) and encryption_ready
     linkedin_ready=configured["linkedin"] and bool(os.getenv("LINKEDIN_REDIRECT_URI")) and encryption_ready
     wordpress_ready=configured["wordpress"] and bool(os.getenv("WORDPRESS_REDIRECT_URI")) and encryption_ready
-    ready={"linkedin":linkedin_ready,"x":x_ready,"wordpress":wordpress_ready}
-    rows={"linkedin":linked_row,"x":xrow,"wordpress":wordpress_row}
+    instagram_ready=configured["instagram"] and bool(os.getenv("INSTAGRAM_REDIRECT_URI")) and encryption_ready
+    ready={"linkedin":linkedin_ready,"x":x_ready,"wordpress":wordpress_ready,"instagram":instagram_ready}
+    rows={"linkedin":linked_row,"x":xrow,"wordpress":wordpress_row,"instagram":instagram_row}
     result=[]
     for p in providers:
         row=rows.get(p)
         connected=bool(row)
         result.append({"platform":p,"connected":connected,"authorization":"Authorized" if connected else "Not connected",
-            "account_name":(("@"+row[0][0]) if p=="x" else row[0][0]) if connected else None,
+            "account_name":(("@"+row[0][0]) if p in ("x","instagram") else row[0][0]) if connected else None,
             "oauth_configured":configured[p],
             "authorization_available":ready.get(p,False),
-            "unavailable_reason":None if ready.get(p) else ("OAuth credentials, redirect URI, or token encryption key are not configured." if p in ready else "This provider connection is not implemented yet.")})
-    return {"mode":"mixed","accounts":result}
+            "unavailable_reason":None if ready.get(p) else "OAuth credentials, redirect URI, or token encryption key are not configured.",
+            "publish_note":"Set PUBLIC_BASE_URL to a public HTTPS address for this backend so Instagram can fetch your media." if p=="instagram" and not os.getenv("PUBLIC_BASE_URL") else None})
+    return {"mode":"live","accounts":result}
 
 def token_cipher():
     key=os.getenv("TOKEN_ENCRYPTION_KEY")
@@ -209,7 +214,16 @@ def social_access_token(platform,uid):
     row=q("SELECT access_enc,refresh_enc,expires FROM social_accounts WHERE platform=? AND user_id=?",(platform,uid))
     if not row: raise HTTPException(409,f"Connect your {platform.title()} account first.")
     access_enc,refresh_enc,expires=row[0]
-    if not expires or expires>__import__("time").time()+90:
+    now=__import__("time").time()
+    if platform=="instagram" and expires and now<expires<now+7*86400:
+        # Long-lived Instagram tokens last ~60 days; renew them in their last week.
+        try:
+            current=token_cipher().decrypt(access_enc.encode()).decode(); renewed=Instagram.refresh_token(current)
+            row2=q("SELECT account_id,account_name FROM social_accounts WHERE platform='instagram' AND user_id=?",(uid,))[0]
+            save_social_account("instagram",uid,row2[0],row2[1],renewed); return renewed["access_token"]
+        except Exception:
+            logging.exception("Instagram token refresh failed; using the current token")
+    if not expires or expires>now+90:
         return token_cipher().decrypt(access_enc.encode()).decode()
     if platform=="linkedin" and refresh_enc:
         try:
@@ -295,6 +309,33 @@ def wordpress_sites():
 @app.delete("/api/accounts/wordpress")
 def disconnect_wordpress():
     with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM social_accounts WHERE platform='wordpress' AND user_id=?",(current_user.get(),))
+    return {"ok":True}
+
+@app.get("/api/accounts/instagram/connect")
+def connect_instagram():
+    if not all(os.getenv(k) for k in ("INSTAGRAM_CLIENT_ID","INSTAGRAM_CLIENT_SECRET")):
+        raise HTTPException(503,"Set INSTAGRAM_CLIENT_ID and INSTAGRAM_CLIENT_SECRET on the backend.")
+    token_cipher(); redirect=social_redirect_uri("instagram")
+    return start_social_oauth("instagram",lambda state: Instagram.authorization_url(os.environ["INSTAGRAM_CLIENT_ID"],redirect,state))
+
+@app.get("/api/accounts/instagram/callback")
+def instagram_callback(code: Optional[str]=None,state: Optional[str]=None,error: Optional[str]=None):
+    if error or not code or not state: return frontend_redirect("instagram_error")
+    if not consume_social_oauth_state("instagram",state): return frontend_redirect("instagram_state_error")
+    try:
+        token=Instagram.exchange_code(code,social_redirect_uri("instagram"))
+        if not token.get("access_token"): raise RuntimeError("Instagram did not return a long-lived token.")
+        who=Instagram.me(token["access_token"])
+        if not who.get("user_id") or not who.get("username"): raise RuntimeError("Instagram did not return the authorized account identity.")
+        save_social_account("instagram",current_user.get(),who["user_id"],who["username"],token)
+        return frontend_redirect("instagram_connected")
+    except Exception:
+        logging.exception("Instagram OAuth callback failed")
+        return frontend_redirect("instagram_error")
+
+@app.delete("/api/accounts/instagram")
+def disconnect_instagram():
+    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM social_accounts WHERE platform='instagram' AND user_id=?",(current_user.get(),))
     return {"ok":True}
 
 @app.get("/api/accounts/x/connect")
@@ -471,6 +512,67 @@ def publish_to_wordpress(aid: str, request: SocialPublishIn):
     except Exception as error:
         fail_social_publish("wordpress",uid,aid,site["id"],error)
 
+# ---- Public, signed, short-lived media links (Instagram downloads media itself, without our session cookie) ----
+def _media_signature(name, expires):
+    secret=hashlib.sha256(("bf-media:"+(os.getenv("TOKEN_ENCRYPTION_KEY") or "")).encode()).digest()
+    return hmac.new(secret,f"{name}:{expires}".encode(),hashlib.sha256).hexdigest()
+
+def public_media_url(name, ttl=3600):
+    base=(os.getenv("PUBLIC_BASE_URL") or "").rstrip("/")
+    if not base.startswith("https://"):
+        raise HTTPException(503,"Set PUBLIC_BASE_URL to the public HTTPS address of this backend (for example your Render URL or a tunnel) so Instagram can download your media.")
+    name=os.path.basename(name); expires=int(__import__("time").time())+ttl
+    return f"{base}/public/media/{name}?expires={expires}&sig={_media_signature(name,expires)}"
+
+@app.get("/public/media/{name}")
+def public_media(name: str, expires: int, sig: str):
+    name=os.path.basename(name)
+    if not os.getenv("TOKEN_ENCRYPTION_KEY") or expires<__import__("time").time() or not hmac.compare_digest(sig,_media_signature(name,expires)):
+        raise HTTPException(403,"This media link is invalid or has expired.")
+    return media(name)
+
+def instagram_jpeg(path):
+    """Instagram accepts JPEG images only; convert generated PNG/WebP slides once and reuse."""
+    if path.lower().endswith((".jpg",".jpeg")): return os.path.basename(path)
+    jpg=os.path.splitext(path)[0]+".ig.jpg"
+    if not os.path.exists(jpg):
+        from PIL import Image as PILImage
+        with PILImage.open(path) as im: im.convert("RGB").save(jpg,"JPEG",quality=92)
+    return os.path.basename(jpg)
+
+def instagram_caption(text):
+    """Carousel and Reel scripts end with a CAPTION: block; post that rather than the whole script."""
+    marker=text.rfind("CAPTION:")
+    return (text[marker+len("CAPTION:"):] if marker>=0 else text).strip()
+
+@app.post("/api/publishing/instagram/{aid}")
+def publish_to_instagram(aid: str, request: SocialPublishIn):
+    uid=current_user.get(); asset=get("asset",aid)
+    if not asset.get("approved"): raise HTTPException(400,"Approve this asset before publishing.")
+    account=q("SELECT account_id,account_name FROM social_accounts WHERE platform='instagram' AND user_id=?",(uid,))
+    if not account: raise HTTPException(409,"Connect your Instagram account first.")
+    caption=instagram_caption(request.text if request.text is not None else asset.get("text",""))
+    video_url=None; image_urls=[]; ai_generated=False
+    if asset.get("video"):
+        path=f"{DATA}/media/{os.path.basename(asset['video'])}"
+        if not os.path.isfile(path): raise HTTPException(404,"The Reel video file is missing; render it again.")
+        video_url=public_media_url(path); ai_generated=(asset.get("video_versions") or [{}])[-1].get("mode","").startswith("ai")
+    else:
+        for slide in (asset.get("meta") or {}).get("slides",[]):
+            if slide.get("image"):
+                path=f"{DATA}/media/{os.path.basename(slide['image'])}"
+                if os.path.isfile(path): image_urls.append(public_media_url(instagram_jpeg(path)))
+    if not video_url and not image_urls:
+        raise HTTPException(400,"Instagram needs an image or video. Generate the carousel images or render the Reel video first.")
+    access=social_access_token("instagram",uid)
+    target_id=account[0][0]
+    begin_social_publish("instagram",uid,aid,target_id)
+    try:
+        media_id,url=Instagram.publish(access,target_id,caption,image_urls=image_urls,video_url=video_url,ai_generated=ai_generated)
+        return save_social_publish("instagram",uid,aid,target_id,media_id,url,"@"+account[0][1],caption)
+    except Exception as error:
+        fail_social_publish("instagram",uid,aid,target_id,error)
+
 @app.post("/api/publish/{aid}")
 def demo_publish(aid: str, request: dict):
     asset = get("asset", aid)
@@ -611,6 +713,7 @@ def generate_asset_images(aid: str):
 
 class ReelVideoIn(BaseModel):
     audio_asset_id: Optional[str] = None
+    mode: str = "storyboard"  # storyboard (free, local) | ai (Gemini video model, paid)
 
 @app.post("/api/assets/{aid}/video")
 def generate_reel_video(aid: str, request: ReelVideoIn = ReelVideoIn()):
@@ -629,16 +732,31 @@ def generate_reel_video(aid: str, request: ReelVideoIn = ReelVideoIn()):
         if not audio_url: raise HTTPException(400, "Generate the Audio Ad voiceover first. Open its editor and choose Generate voiceover.")
         audio_path = f"{DATA}/media/{os.path.basename(audio_url)}"
         if not os.path.isfile(audio_path): raise HTTPException(404,"The Audio Ad voiceover file is missing; generate it again.")
+    if request.mode not in ("storyboard", "ai"): raise HTTPException(400, "Choose storyboard or ai video mode.")
     filename = f"{aid}-reel-{uuid.uuid4().hex[:8]}.mp4"; path = f"{DATA}/media/{filename}"
-    try:
-        V.render_reel(campaign["ctx"].get("brandName", "BrandForge"), scenes, campaign["ctx"].get("colors", []), path, audio_path)
-    except Exception as e:
-        if os.path.exists(path): os.remove(path)
-        raise HTTPException(502, f"Could not render this Reel video: {e}")
-    asset.setdefault("video_versions", []).append({"url":f"/api/media/{filename}","created":datetime.utcnow().isoformat(),"mode":"free storyboard renderer","audio_asset_id":audio_asset_id})
+    if request.mode == "ai":
+        if not os.getenv("GEMINI_API_KEY"): raise HTTPException(400, "Set GEMINI_API_KEY in backend/.env to generate AI video.")
+        model = os.getenv("GEMINI_VIDEO_MODEL", A.VIDEO_MODEL_DEFAULT); mode_label = f"ai: {model}"
+        raw = f"{DATA}/media/{aid}-ai-{uuid.uuid4().hex[:8]}.mp4"
+        try:
+            with open(raw, "wb") as f: f.write(A.generate_video(A.reel_video_prompt(campaign["ctx"], campaign["plan"], scenes), "9:16"))
+            if audio_path: V.replace_audio(raw, audio_path, path); os.remove(raw)
+            else: os.replace(raw, path)
+        except Exception as e:
+            for leftover in (raw, path):
+                if os.path.exists(leftover): os.remove(leftover)
+            raise HTTPException(502, f"Could not generate the AI video: {e}")
+    else:
+        mode_label = "free storyboard renderer"
+        try:
+            V.render_reel(campaign["ctx"].get("brandName", "BrandForge"), scenes, campaign["ctx"].get("colors", []), path, audio_path)
+        except Exception as e:
+            if os.path.exists(path): os.remove(path)
+            raise HTTPException(502, f"Could not render this Reel video: {e}")
+    asset.setdefault("video_versions", []).append({"url":f"/api/media/{filename}","created":datetime.utcnow().isoformat(),"mode":mode_label,"audio_asset_id":audio_asset_id})
     asset["video"] = f"/api/media/{filename}"; asset["approved"] = False
     put("asset", aid, asset, asset["campaign_id"])
-    return {"video":asset["video"],"asset":asset,"mode":"free storyboard renderer"}
+    return {"video":asset["video"],"asset":asset,"mode":mode_label}
 
 def ctx_of(a): return get("campaign", a["campaign_id"])
 

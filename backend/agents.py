@@ -19,10 +19,10 @@ def provider():
     if os.getenv("OPENAI_API_KEY"): return "openai"
     return None
 
-def _post(url, headers, body):
+def _post(url, headers, body, timeout=90):
     req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json", **headers})
     try:
-        with urllib.request.urlopen(req, timeout=90) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace").strip()
@@ -265,6 +265,60 @@ def tts(text):
             if audio: break
     if not audio: raise ValueError("Gemini returned no audio data.")
     return base64.b64decode(audio)
+
+# ---------------- AI video (optional, paid) ----------------
+VIDEO_MODEL_DEFAULT = "gemini-omni-1.2-flash"  # Veo preview models on the Gemini API shut down 2026-10-22
+
+def reel_video_prompt(ctx, plan, scenes):
+    """Turn the approved Reel storyboard into one text-to-video prompt."""
+    shots = "\n".join(f"- {s.get('time', '')} {s.get('visual', '')}. Voiceover: {s.get('voiceover', '')}".strip() for s in scenes[:6])
+    colors = ", ".join(ctx.get("colors", [])[:4])
+    return (f"A vertical 9:16 social media Reel for the brand {ctx.get('brandName', '')}. "
+            f"About the brand: {ctx.get('description', '')} Audience: {ctx.get('audience', '')}. Tone: {ctx.get('tone', '')}. "
+            f"Look and feel: {ctx.get('visualStyle', '')}. "
+            f"Campaign idea: {plan.get('idea', '')}\n"
+            f"Shot list, in order:\n{shots}\n"
+            f"Visual style: polished, natural lighting, colour palette leaning on {colors}. "
+            "Smooth handheld camera, quick cuts between shots, upbeat music bed. "
+            "Do not render any on-screen text, captions, logos, or watermarks.")
+
+def _find_video(node):
+    """Find the first video payload (inline base64 or URI) anywhere in an Interactions response."""
+    if isinstance(node, dict):
+        if node.get("type") == "video" and (node.get("data") or node.get("uri")): return node
+        for value in node.values():
+            found = _find_video(value)
+            if found: return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _find_video(value)
+            if found: return found
+    return None
+
+def generate_video(prompt, aspect_ratio="9:16"):
+    """Text-to-video with Gemini Omni through the Interactions API. Returns MP4 bytes."""
+    key = os.getenv("GEMINI_API_KEY")
+    if not key: raise RuntimeError("Set GEMINI_API_KEY to generate AI video.")
+    d = _post("https://generativelanguage.googleapis.com/v1beta/interactions", {"x-goog-api-key": key},
+              {"model": os.getenv("GEMINI_VIDEO_MODEL", VIDEO_MODEL_DEFAULT), "input": prompt,
+               "response_format": {"type": "video", "aspect_ratio": aspect_ratio,
+                                   "resolution": os.getenv("GEMINI_VIDEO_RESOLUTION", "720p"),
+                                   "duration": os.getenv("GEMINI_VIDEO_DURATION", "10s")},
+               "store": False}, timeout=900)
+    video = _find_video(d)
+    if not video: raise ValueError("Gemini returned no video. Check that your key has paid-tier access to the video model.")
+    if video.get("data"): return base64.b64decode(video["data"])
+    uri = video["uri"]  # file reference: wait until ACTIVE, then download
+    file_id = uri.rsplit("files/", 1)[-1].split(":")[0].split("?")[0]
+    base = f"https://generativelanguage.googleapis.com/v1beta/files/{file_id}"
+    for _ in range(60):
+        req = urllib.request.Request(base, headers={"x-goog-api-key": key})
+        with urllib.request.urlopen(req, timeout=30) as r: state = json.loads(r.read()).get("state")
+        if state == "ACTIVE": break
+        if state == "FAILED": raise RuntimeError("Gemini could not finish the video file.")
+        time.sleep(5)
+    req = urllib.request.Request(base + ":download?alt=media", headers={"x-goog-api-key": key})
+    with urllib.request.urlopen(req, timeout=300) as r: return r.read()
 
 def generate_image(prompt, aspect_ratio="4:5"):
     image_prompt = prompt
