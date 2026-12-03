@@ -567,6 +567,16 @@ def edit_campaign(cid: str, plan: dict):
         mark_campaign_review(cam, "Campaign strategy changed")
     put("campaign", cid, cam, cam["brand_id"]); return cam
 
+@app.get("/api/campaigns")
+def campaigns():  # dashboard summaries for the signed-in user, newest first
+    out = []
+    for c in listing("campaign"):
+        items = listing("asset", c["id"])
+        out.append({"id": c["id"], "brand_id": c["brand_id"], "name": c.get("plan", {}).get("name"), "brand": c.get("ctx", {}).get("brandName"),
+                    "colors": c.get("ctx", {}).get("colors", []), "status": c.get("status"), "created": c.get("created"),
+                    "assets": len(items), "approved": sum(1 for x in items if x.get("approved")), "needs_review": bool(c.get("review_reason"))})
+    return sorted(out, key=lambda x: x["created"] or "", reverse=True)
+
 @app.get("/api/campaign/{cid}")
 def campaign(cid: str):
     c = get("campaign", cid); c["assets"] = listing("asset", cid); return c

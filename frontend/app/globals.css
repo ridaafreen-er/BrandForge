@@ -1,52 +1,30 @@
 @tailwind base; @tailwind components; @tailwind utilities;
 
-html {
+:root {
+  --paper: 241 242 238; --card: 255 255 255; --side: 233 234 228; --ink: 23 23 31; --mute: 102 106 115; --rule: 220 221 215;
+  --ultra: 59 45 245; --ultra-soft: 236 235 255; --ok: 14 138 85; --bad: 200 50 63;
+  color-scheme: light;
+}
+.dark {
+  --paper: 15 15 20; --card: 24 24 31; --side: 19 19 25; --ink: 236 236 242; --mute: 150 152 166; --rule: 44 44 56;
+  --ultra: 118 104 255; --ultra-soft: 33 30 66; --ok: 52 211 153; --bad: 248 113 113;
   color-scheme: dark;
-  background: #0C0F14;
-  color: #E6EBF2;
 }
 
-body {
-  font-family: var(--font-body), sans-serif;
-}
+html { background: rgb(var(--paper)); color: rgb(var(--ink)); }
+body { font-family: var(--font-body), sans-serif; -webkit-font-smoothing: antialiased; }
+* { scrollbar-width: thin; scrollbar-color: rgb(var(--mute) / .35) transparent; }
+::selection { background: #E4FF52; color: #17171F; }
 
-/* Custom scrollbars with transparent track */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.25) transparent;
-}
+.btn { @apply inline-flex items-center justify-center gap-2 rounded-[10px] px-4 py-2.5 text-sm font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ultra disabled:cursor-not-allowed disabled:opacity-40; }
+.btn-primary { @apply btn bg-ultra text-white hover:brightness-110; }
+.btn-dark { @apply btn bg-ink text-paper hover:opacity-90; }
+.btn-ghost { @apply btn border border-rule bg-card text-ink hover:border-ink/40; }
+.btn-text { @apply btn px-2 text-mute hover:text-ink; }
+.inp { @apply w-full rounded-lg border border-rule bg-card px-3 py-2.5 text-[15px] text-ink outline-none transition-colors placeholder:text-mute/60 focus:border-ultra focus:ring-2 focus:ring-ultra/20; }
+.lbl { @apply mb-1.5 block text-sm font-medium text-ink; }
+.hint { @apply mt-1 text-xs text-mute; }
+.chip { @apply inline-flex items-center rounded-full border border-rule bg-card px-3 py-1 text-sm; }
+.panel { @apply rounded-2xl border border-rule bg-card; }
 
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.25);
-  border-radius: 9999px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.4);
-}
-
-::-webkit-scrollbar-button {
-  display: none;
-  width: 0;
-  height: 0;
-}
-
-::-webkit-scrollbar-corner {
-  background: transparent;
-}
-
-.btn { @apply rounded-lg px-4 py-2 text-sm font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-ember disabled:opacity-40; }
-.btn-primary { @apply btn bg-ember text-ink hover:brightness-110; }
-.btn-ghost { @apply btn border border-line text-[#E6EBF2] hover:bg-panel; }
-.inp { @apply w-full rounded-lg border border-line bg-ink px-3 py-2 text-sm outline-none focus:border-steel; }
-.lbl { @apply mb-1 block text-xs font-medium text-mute; }
-@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
