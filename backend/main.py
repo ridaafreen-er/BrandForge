@@ -636,7 +636,8 @@ def create_campaign(i: CampaignIn):
 
 def run_asset(aid, uid):
     user_token = current_user.set(uid)
-    a = get("asset", aid); cam = get("campaign", a["campaign_id"])
+    try: a = get("asset", aid); cam = get("campaign", a["campaign_id"])
+    except HTTPException: current_user.reset(user_token); return  # asset was replaced by a newer run
     try:
         text, meta, eng = A.generate_asset(a["platform"], cam["ctx"], cam["plan"])
         a.update(text=text, meta=meta, engine=eng, critic=A.critic(a["platform"], text, cam["ctx"]), status="ready", versions=[{"text": text, "label": "Original", "at": datetime.utcnow().isoformat()}])
@@ -647,15 +648,24 @@ def run_asset(aid, uid):
 
 @app.post("/api/campaign/generate")
 def generate(i: CampaignIn):  # here brand_id field carries the campaign id
-    uid = current_user.get(); cam = get("campaign", i.brand_id); cam["status"] = "generating"; put("campaign", cam["id"], cam, cam["brand_id"])
+    uid = current_user.get(); cam = get("campaign", i.brand_id)
+    started = cam.get("generating_started") or 0
+    if cam.get("status") == "generating" and __import__("time").time() - started < 600:  # older runs were interrupted (e.g. a restart)
+        raise HTTPException(409, "This campaign is already being written. Wait for it to finish.")
+    cam["status"] = "generating"; cam["generating_started"] = __import__("time").time(); cam.pop("review_reason", None); put("campaign", cam["id"], cam, cam["brand_id"])
+    with lock, sqlite3.connect(DB, timeout=15) as c:  # replace the previous set of assets instead of piling up duplicates
+        c.execute("DELETE FROM docs WHERE kind='asset' AND parent=? AND user_id=?", (cam["id"], uid))
     ids = []
     for p in [x["platform"] for x in cam["plan"]["platforms"]]:
         fmt = A.PLAN_FORMATS[p]; aid = uuid.uuid4().hex[:10]; ids.append(aid)
         put("asset", aid, {"id": aid, "campaign_id": cam["id"], "platform": p, "format": fmt[0], "ratio": fmt[1], "summary": fmt[2], "status": "generating", "text": "", "meta": {}, "critic": None, "versions": [], "approved": False}, cam["id"])
     def finish():
         user_token = current_user.set(uid)
-        list(pool.map(lambda aid: run_asset(aid, uid), ids)); c = get("campaign", cam["id"]); c["status"] = "ready"; put("campaign", c["id"], c, c["brand_id"])
-        current_user.reset(user_token)
+        try: list(pool.map(lambda aid: run_asset(aid, uid), ids))
+        except Exception: logging.exception("Campaign generation failed")
+        finally:
+            c = get("campaign", cam["id"]); c["status"] = "ready"; put("campaign", c["id"], c, c["brand_id"])
+            current_user.reset(user_token)
     threading.Thread(target=finish, daemon=True).start()
     return {"started": ids}
 
@@ -768,8 +778,9 @@ def regenerate(aid: str, i: RegenIn = RegenIn()):
     a = get("asset", aid); cam = ctx_of(a)
     fb = " ".join([i.instruction, (a.get("critic") or {}).get("improve", "")]).strip() or "Improve brand fit."
     text, meta, eng = A.generate_asset(a["platform"], cam["ctx"], cam["plan"], feedback=fb, previous=a["text"])
-    old = a["critic"]; new = A.critic(a["platform"], text, cam["ctx"])
-    a["versions"].append({"text": text, "label": f"Regenerated ({old['overall']} → {new['overall']})", "at": datetime.utcnow().isoformat()})
+    old = a.get("critic") or {}; new = A.critic(a["platform"], text, cam["ctx"])
+    label = f"Regenerated ({old['overall']} → {new['overall']})" if "overall" in old else f"Regenerated ({new['overall']})"
+    a.setdefault("versions", []).append({"text": text, "label": label, "at": datetime.utcnow().isoformat()})
     a.update(text=text, meta=meta or a["meta"], critic=new, engine=eng, status="ready", approved=False); put("asset", aid, a, a["campaign_id"]); return a
 
 class EditIn(BaseModel):
@@ -792,11 +803,21 @@ def refine(aid: str, i: RefineIn):
 
 @app.post("/api/assets/{aid}/restore/{idx}")
 def restore(aid: str, idx: int):
-    a = get("asset", aid); v = a["versions"][idx]; return edit(aid, EditIn(text=v["text"], label=f"Restored: {v['label']}"))
+    a = get("asset", aid)
+    if not 0 <= idx < len(a.get("versions", [])): raise HTTPException(404, "That version does not exist.")
+    v = a["versions"][idx]; return edit(aid, EditIn(text=v["text"], label=f"Restored: {v['label']}"))
 
 @app.post("/api/assets/{aid}/approve")
 def approve(aid: str):
-    a = get("asset", aid); a["approved"] = True; put("asset", aid, a, a["campaign_id"]); return a
+    a = get("asset", aid)
+    if a.get("status") in ("generating", "error"): raise HTTPException(400, "This piece isn't ready to approve yet.")
+    a["approved"] = True
+    if a.get("status") == "needs_review": a["status"] = "ready"  # approving is the review
+    put("asset", aid, a, a["campaign_id"])
+    cam = get("campaign", a["campaign_id"])
+    if cam.get("review_reason") and not any(x.get("status") == "needs_review" for x in listing("asset", cam["id"])):
+        cam.pop("review_reason"); put("campaign", cam["id"], cam, cam["brand_id"])
+    return a
 
 @app.post("/api/assets/{aid}/voiceover")
 def voiceover(aid: str):
@@ -840,4 +861,7 @@ def export(cid: str):
             for ext in ("wav", "mp3"):
                 path = f"{DATA}/media/{a['id']}.{ext}"
                 if os.path.exists(path): z.write(path, f"audio/{a['platform']}.{ext}")
+            if a.get("video"):
+                path = f"{DATA}/media/{os.path.basename(a['video'])}"
+                if os.path.exists(path): z.write(path, f"video/{a['platform']}.mp4")
     return Response(buf.getvalue(), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="brandforge-{cid}.zip"'})

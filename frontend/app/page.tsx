@@ -134,7 +134,7 @@ export default function App() {
   const startDemo = () => { clearInterval(poll.current); setForm(DEMO); setBrand(null); setCam(null); setBriefStep(2); setView("brief"); analyze(DEMO); };
   const newCampaign = () => { clearInterval(poll.current); setBrand(null); setCam(null); setForm({ ...EMPTY }); setBriefStep(0); setView("brief"); };
   const approve = () => run("Planning your campaign…", async () => { await J(`/api/brand/${brand.id}/approve`, "POST"); setCam(await J("/api/campaign/create", "POST", { brand_id: brand.id })); setView("plan"); });
-  const generate = () => run("Starting the writers…", async () => { await J("/api/campaign/generate", "POST", { brand_id: cam.id }); setView("gen"); startPoll(cam.id); });
+  const generate = () => { if (assets.length && !window.confirm("Write the whole campaign again? This replaces the current pieces, including your edits and approvals.")) return; run("Starting the writers…", async () => { await J("/api/campaign/generate", "POST", { brand_id: cam.id }); setCam(await J(`/api/campaign/${cam.id}`)); setView("gen"); startPoll(cam.id); }); };
   const openCampaign = (c: any) => run("Opening campaign…", async () => {
     clearInterval(poll.current);
     const [full, brands] = await Promise.all([J(`/api/campaign/${c.id}`), J("/api/brands")]);
@@ -278,7 +278,7 @@ export default function App() {
                   e.preventDefault();
                   if (briefStep < 2) return setBriefStep(briefStep + 1);
                   if (!form.platforms.length) return;
-                  brand ? run("Saving brief…", async () => { const b = await J(`/api/brand/${brand.id}`, "PUT", form); setBrand(b); setView("kit"); }) : analyze();
+                  brand ? run("Saving brief…", async () => { const b = await J(`/api/brand/${brand.id}`, "PUT", form); setBrand(b); if (cam) await refresh(); setView("kit"); }) : analyze();
                 }}>
                   {briefStep === 0 && <>
                     <Field k="brand_name" l="Brand name" req ph="Brew & Bloom" form={form} setForm={setForm} />
@@ -317,7 +317,7 @@ export default function App() {
             </div>
             <ActionBar back={briefStep > 0 ? ["Back", () => setBriefStep(briefStep - 1)] : brand ? ["Back to brand kit", () => setView("kit")] : ["Dashboard", () => setView("home")]} note={`Step ${briefStep + 1} of 3`}>
               {!brand && <button type="button" className="btn-text" onClick={() => setForm({ ...form, ...DEMO })}>Fill with sample brand</button>}
-              <button form="brief" className="btn-primary" disabled={!!busy || (briefStep === 2 && !form.platforms.length)}>{briefStep < 2 ? "Next" : brand ? "Save and rebuild kit" : "Build brand kit"}</button>
+              <button form="brief" className="btn-primary" disabled={!!busy || (briefStep === 2 && !form.platforms.length)}>{briefStep < 2 ? "Next" : brand ? "Save changes" : "Build brand kit"}</button>
             </ActionBar>
           </Page>}
 
@@ -375,7 +375,7 @@ export default function App() {
               </ul>
             </div>
             <ActionBar back={["Back to strategy", () => setView("plan")]}>
-              <button className="btn-primary" disabled={!assets.length || readyN < assets.length} onClick={() => setView("board")}>Review content</button>
+              <button className="btn-primary" disabled={!assets.length || cam?.status !== "ready"} onClick={() => setView("board")}>Review content</button>
             </ActionBar>
           </Page>}
 
@@ -387,7 +387,7 @@ export default function App() {
               <Stat label="Approved" value={`${approvedN}/${assets.length}`} bar={assets.length ? approvedN / assets.length : 0} />
               <Stat label="Average brand fit" value={assets.filter((a) => a.critic).length ? (assets.reduce((s, a) => s + (a.critic?.overall || 0), 0) / assets.filter((a) => a.critic).length).toFixed(1) : "–"} />
             </div>
-            <div className="grid gap-5 md:grid-cols-2 2xl:grid-cols-3">{assets.map((a) => <AssetCard key={a.id} a={a} cam={cam} onEdit={() => setEdit(a)} onRegen={() => regen(a)} onApprove={() => approveAsset(a)} onGenerateImages={() => generateImages(a)} onGenerateVideo={(audioId:string,mode:string)=>generateReelVideo(a,audioId,mode)} aiVideo={Boolean(sys?.ai_video)} audioAssets={assets.filter(x=>x.platform==="audio"&&x.audio)} imageEnabled={Boolean(sys?.images)} />)}</div>
+            <div className="grid items-start gap-5 md:grid-cols-2 2xl:grid-cols-3">{assets.map((a) => <AssetCard key={a.id} a={a} cam={cam} onEdit={() => setEdit(a)} onRegen={() => regen(a)} onApprove={() => approveAsset(a)} onGenerateImages={() => generateImages(a)} onGenerateVideo={(audioId:string,mode:string)=>generateReelVideo(a,audioId,mode)} aiVideo={Boolean(sys?.ai_video)} audioAssets={assets.filter(x=>x.platform==="audio"&&x.audio)} imageEnabled={Boolean(sys?.images)} />)}</div>
             <ActionBar back={["Back to strategy", () => setView("plan")]}>
               <button className="btn-text" onClick={() => navigator.clipboard.writeText(report())}>Copy all text</button>
               <button className="btn-ghost" onClick={doExport}>Download .zip</button>
@@ -617,10 +617,12 @@ function AssetCard({ a, cam, onEdit, onRegen, onApprove, onGenerateImages, onGen
     {a.platform==="reels"&&a.video?<div className="mb-4"><video controls playsInline crossOrigin="use-credentials" className="w-full rounded-xl bg-black" src={`${API}${a.video}`} /><div className="mt-2 flex items-center justify-between text-xs"><span className="text-mute">{a.video_versions?.at(-1)?.mode?.startsWith("ai")?"AI video":"Slideshow"}, {a.video_versions?.at(-1)?.audio_asset_id?"with voiceover":"no voiceover"}</span><a className="font-semibold text-ultra hover:underline" href={`${API}${a.video}`} download={`${cam.ctx.brandName}-reel.mp4`}>Download MP4</a></div></div>:<Visual a={a} cam={cam} />}
     {a.platform==="reels"&&<div className="mb-4 rounded-xl bg-paper p-3"><label className="mb-1 block text-xs font-medium" htmlFor={`reel-audio-${a.id}`}>Voiceover for the video</label><select id={`reel-audio-${a.id}`} className="inp mb-2 py-2 text-sm" value={audioId} onChange={e=>setAudioId(e.target.value)}><option value="">No voiceover</option>{audioAssets.map((x:any)=><option key={x.id} value={x.id}>Audio ad voiceover</option>)}</select><div className="grid gap-2 sm:grid-cols-2"><button className="btn-ghost" onClick={()=>onGenerateVideo(audioId,"storyboard")} disabled={a.status==="needs_review"} title="Free animated slideshow made from the script">Slideshow video</button><button className="btn-dark" onClick={()=>onGenerateVideo(audioId,"ai")} disabled={a.status==="needs_review"||!aiVideo} title={aiVideo?"Real AI-generated footage from the script (paid)":"Needs a Gemini key on the backend"}>AI video</button></div>{!aiVideo&&<p className="mt-2 text-[11px] text-mute">AI video needs a Gemini key on the backend.</p>}{!audioAssets.length&&<p className="mt-2 text-[11px] text-mute">To add a voiceover, generate one from the Audio ad editor first (needs a Gemini key).</p>}</div>}
     {a.platform === "instagram" && <div className="mb-4"><button className="btn-ghost w-full" onClick={onGenerateImages} disabled={!imageEnabled}>Generate carousel images</button>{!imageEnabled && <p className="mt-1 text-[11px] text-mute">Needs a Gemini key on the backend.</p>}</div>}
+    {a.status === "error" && <p className="mb-3 rounded-xl bg-bad/10 px-3 py-2 text-sm text-bad">This piece failed to generate{a.error ? `: ${a.error}` : "."} Use Rewrite to try again.</p>}
+    {a.status === "needs_review" && <p className="mb-3 rounded-xl bg-paper px-3 py-2 text-sm text-mute">The brief or strategy changed. Check this piece still fits, then approve it again.</p>}
     <p className={`whitespace-pre-wrap text-[15px] leading-relaxed ${open ? "" : "line-clamp-6"}`}>{a.text}</p>
     <button className="mt-1 self-start text-sm font-medium text-ultra hover:underline" onClick={() => setOpen(!open)}>{open ? "Show less" : "Read all"}</button>
     {a.critic?.feedback?.length > 0 && <details className="mt-4 rounded-xl bg-paper px-3 py-2 text-sm"><summary className="cursor-pointer font-medium">Critic notes</summary><ul className="mt-2 space-y-1 text-mute">{a.critic.feedback.slice(0, 3).map((f: string, i: number) => <li key={i}>{f}</li>)}</ul></details>}
-    <div className="mt-auto flex flex-wrap items-center gap-2 pt-5"><button className="btn-ghost" onClick={onEdit}>Edit</button><button className="btn-ghost" onClick={onRegen}>Rewrite</button><button className={`ml-auto ${a.approved ? "btn-text" : "btn-dark"}`} onClick={onApprove} disabled={a.approved}>{a.approved ? "Approved" : "Approve"}</button></div>
+    <div className="mt-auto flex flex-wrap items-center gap-2 pt-5"><button className="btn-ghost" onClick={onEdit}>Edit</button><button className="btn-ghost" onClick={onRegen}>Rewrite</button><button className={`ml-auto ${a.approved ? "btn-text" : "btn-dark"}`} onClick={onApprove} disabled={a.approved || a.status === "error"}>{a.approved ? "Approved" : a.status === "needs_review" ? "Approve again" : "Approve"}</button></div>
   </article>;
 }
 
