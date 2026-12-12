@@ -88,6 +88,7 @@ export default function App() {
   const [user, setUser] = useState<any>(null);
   const [authReady, setAuthReady] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
+  const [voiceTake, setVoiceTake] = useState(0); // a new take reuses the same URL, so this makes the player reload it
   const poll = useRef<any>(null);
 
   useEffect(() => { J("/api/status").then(setSys).catch(() => setErr(`Can't reach the BrandForge server at ${API}. Start the backend (see README), then reload.`)); }, []);
@@ -155,6 +156,15 @@ export default function App() {
     const result = await J(`/api/assets/${a.id}/images`, "POST");
     await refresh();
     if (result.errors?.length) setErr(`${result.generated} images generated. ${result.errors.join("; ")}`);
+  });
+  const generateVoiceover = (a: any) => run("Generating voiceover…", async () => {
+    const r = await J(`/api/assets/${a.id}/voiceover`, "POST");
+    if (!r.ok) throw new Error(r.message);
+    setVoiceTake(Date.now()); await refresh();
+  });
+  const downloadVoiceover = (a: any) => run("Downloading voiceover…", async () => {
+    const r = await api(a.audio); const u = URL.createObjectURL(await r.blob());
+    const l = document.createElement("a"); l.href = u; l.download = `${cam.ctx.brandName}-audio-ad.wav`; l.click(); URL.revokeObjectURL(u);
   });
   const generateReelVideo = (a:any,audioAssetId="",mode="storyboard") => {
     if(mode==="ai"&&!window.confirm("Generate an AI video with Gemini? This is billed to your Gemini API key (about $0.07 per second of 720p video) and can take a few minutes."))return;
@@ -383,7 +393,7 @@ export default function App() {
               <Stat label="Approved" value={`${approvedN}/${assets.length}`} bar={assets.length ? approvedN / assets.length : 0} />
               <Stat label="Average brand fit" value={assets.filter((a) => a.critic).length ? (assets.reduce((s, a) => s + (a.critic?.overall || 0), 0) / assets.filter((a) => a.critic).length).toFixed(1) : "–"} />
             </div>
-            <div className="grid items-start gap-5 md:grid-cols-2 2xl:grid-cols-3">{assets.map((a) => <AssetCard key={a.id} a={a} cam={cam} onEdit={() => setEdit(a)} onRegen={() => regen(a)} onApprove={() => approveAsset(a)} onGenerateImages={() => generateImages(a)} onGenerateVideo={(audioId:string,mode:string)=>generateReelVideo(a,audioId,mode)} aiVideo={Boolean(sys?.ai_video)} audioAssets={assets.filter(x=>x.platform==="audio"&&x.audio)} imageEnabled={Boolean(sys?.images)} />)}</div>
+            <div className="grid items-start gap-5 md:grid-cols-2 2xl:grid-cols-3">{assets.map((a) => <AssetCard key={a.id} a={a} cam={cam} onEdit={() => setEdit(a)} onRegen={() => regen(a)} onApprove={() => approveAsset(a)} onGenerateImages={() => generateImages(a)} onGenerateVoiceover={() => generateVoiceover(a)} onDownloadVoiceover={() => downloadVoiceover(a)} voiceTake={voiceTake} voiceEnabled={Boolean(sys?.voice)} busy={!!busy} onGenerateVideo={(audioId:string,mode:string)=>generateReelVideo(a,audioId,mode)} aiVideo={Boolean(sys?.ai_video)} audioAssets={assets.filter(x=>x.platform==="audio"&&x.audio)} imageEnabled={Boolean(sys?.images)} />)}</div>
             <ActionBar back={["Back to strategy", () => setView("plan")]}>
               <button className="btn-text" onClick={() => navigator.clipboard.writeText(report())}>Copy all text</button>
               <button className="btn-ghost" onClick={doExport}>Download .zip</button>
@@ -391,7 +401,7 @@ export default function App() {
             </ActionBar>
           </Page>}
 
-          {view === "publish" && cam && <Page title="Publish" lead="Send approved pieces to your connected accounts. You'll confirm before anything goes live. Accounts that aren't connected get a preview instead. For Instagram, Reels and X, copy or download the content and post it yourself.">
+          {view === "publish" && cam && <Page title="Publish" lead="Send LinkedIn posts and blog articles to your connected accounts. You'll confirm before anything goes live. Accounts that aren't connected get a preview instead. For Instagram, Reels and X, copy or download the content and post it yourself.">
             <div className="panel mb-6 p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap gap-2">{["linkedin", "wordpress"].map((p) => <span key={p} className="chip gap-2"><span className={`h-2 w-2 rounded-full ${connected(p) ? "bg-ok" : "bg-rule"}`} />{LABEL[p]}<span className="text-mute">{connected(p) ? "live" : "preview only"}</span></span>)}</div>
@@ -407,8 +417,9 @@ export default function App() {
               <div className="min-w-0"><div className="mb-1 flex items-center gap-2"><h2 className="font-semibold">{LABEL[a.platform]}</h2>{a.approved ? <span className="rounded-full bg-mark px-2 py-0.5 text-xs font-semibold text-mark-ink">Approved</span> : <span className="text-xs text-mute">Not approved yet</span>}</div><p className={`line-clamp-2 whitespace-pre-wrap text-sm ${a.approved ? "" : "text-mute"}`}>{a.text}</p></div>
               {!a.approved ? <div className="flex content-start gap-2 lg:justify-end"><button className="btn-text" onClick={() => setEdit(a)}>Edit</button><button className="btn-dark" disabled={!!busy} onClick={() => approveAsset(a)}>Approve</button></div> :
               <div className="flex flex-wrap content-start gap-2 lg:max-w-[460px] lg:justify-end">
-                {connected("linkedin") ? <button className="btn-primary" disabled={linkedinTarget==="organization"&&!selectedLinkedinOrganization} onClick={()=>publishLinkedin(a)}>Publish to LinkedIn</button> : <button className="btn-ghost" onClick={()=>simulate(a,"linkedin")}>Preview LinkedIn</button>}
-                {connected("wordpress") ? <button className="btn-primary" disabled={!selectedWordpressSite} onClick={()=>publishWordpress(a)}>Publish to WordPress</button> : <button className="btn-ghost" onClick={()=>simulate(a,"wordpress")}>Preview WordPress</button>}
+                {a.platform === "linkedin" && (connected("linkedin") ? <button className="btn-primary" disabled={linkedinTarget==="organization"&&!selectedLinkedinOrganization} onClick={()=>publishLinkedin(a)}>Publish to LinkedIn</button> : <button className="btn-ghost" onClick={()=>simulate(a,"linkedin")}>Preview LinkedIn</button>)}
+                {a.platform === "blog" && (connected("wordpress") ? <button className="btn-primary" disabled={!selectedWordpressSite} onClick={()=>publishWordpress(a)}>Publish to WordPress</button> : <button className="btn-ghost" onClick={()=>simulate(a,"wordpress")}>Preview WordPress</button>)}
+                {!["linkedin", "blog"].includes(a.platform) && <CopyButton text={a.text} onError={setErr} />}
               </div>}
             </li>)}</ul>
             <ActionBar back={["Back to review", () => setView("board")]}><button className="btn-ghost" onClick={openHistory}>View history</button></ActionBar>
@@ -444,6 +455,11 @@ export default function App() {
 /* ---------- shared pieces ---------- */
 function Logo() {
   return <span className="flex items-center gap-2.5 font-display text-[15px] font-semibold tracking-tight"><span className="grid h-8 w-8 grid-cols-2 overflow-hidden rounded-lg" aria-hidden><span className="bg-ultra" /><span className="bg-mark" /><span className="bg-[#17171F] dark:bg-white" /><span className="bg-[#F4B860]" /></span>BrandForge</span>;
+}
+function CopyButton({ text, onError }: any) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => { if (!copied) return; const t = setTimeout(() => setCopied(false), 2000); return () => clearTimeout(t); }, [copied]);
+  return <button className="btn-ghost" onClick={async () => { try { await navigator.clipboard.writeText(text); setCopied(true); } catch { onError("Couldn't copy the text. Select it and copy it yourself."); } }}><span aria-live="polite">{copied ? "Copied" : "Copy text"}</span></button>;
 }
 function Req() { return <span className="text-bad" aria-label="required">*</span>; }
 function Field({ k, l, req, ph, hint, form, setForm }: any) {
@@ -539,7 +555,7 @@ const GUIDE_CHANNELS = [
   ["Instagram carousel", "Copy or download, then post it yourself"],
   ["Reel script and video", "Copy or download, then post it yourself"],
   ["X post", "Copy, then post it yourself"],
-  ["Audio ad script and voiceover", "Copy or download"],
+  ["Audio ad script and voiceover", "Generate the voiceover on its card, then download"],
 ];
 const GUIDE_FAQ = [
   ["Will anything post without asking me?", "No. You approve each piece first, then confirm again before it goes live."],
@@ -647,7 +663,7 @@ function Visual({ a, cam }: any) {
   </div>;
 }
 
-function AssetCard({ a, cam, onEdit, onRegen, onApprove, onGenerateImages, onGenerateVideo, audioAssets=[], imageEnabled, aiVideo }: any) {
+function AssetCard({ a, cam, onEdit, onRegen, onApprove, onGenerateImages, onGenerateVideo, onGenerateVoiceover, onDownloadVoiceover, voiceTake, voiceEnabled, busy, audioAssets=[], imageEnabled, aiVideo }: any) {
   const [open, setOpen] = useState(false);
   const [audioId,setAudioId]=useState("");
   const sc = a.critic?.overall ?? 0;
@@ -655,7 +671,12 @@ function AssetCard({ a, cam, onEdit, onRegen, onApprove, onGenerateImages, onGen
     {a.approved && <span className="absolute -top-3 right-5 rotate-2 rounded-md bg-mark px-2.5 py-1 text-xs font-bold text-mark-ink shadow-sm">Approved</span>}
     <div className="mb-4 flex items-start justify-between gap-3"><div><h2 className="font-display text-base font-semibold">{LABEL[a.platform]}</h2><p className="text-xs text-mute">{a.format}, {a.ratio}</p></div>{a.critic && <Score s={sc} />}</div>
     {a.platform==="reels"&&a.video?<div className="mb-4"><video controls playsInline crossOrigin="use-credentials" className="w-full rounded-xl bg-black" src={`${API}${a.video}`} /><div className="mt-2 flex items-center justify-between text-xs"><span className="text-mute">{a.video_versions?.at(-1)?.mode?.startsWith("ai")?"AI video":"Slideshow"}, {a.video_versions?.at(-1)?.audio_asset_id?"with voiceover":"no voiceover"}</span><a className="font-semibold text-ultra hover:underline" href={`${API}${a.video}`} download={`${cam.ctx.brandName}-reel.mp4`}>Download MP4</a></div></div>:<Visual a={a} cam={cam} />}
-    {a.platform==="reels"&&<div className="mb-4 rounded-xl bg-paper p-3"><label className="mb-1 block text-xs font-medium" htmlFor={`reel-audio-${a.id}`}>Voiceover for the video</label><select id={`reel-audio-${a.id}`} className="inp mb-2 py-2 text-sm" value={audioId} onChange={e=>setAudioId(e.target.value)}><option value="">No voiceover</option>{audioAssets.map((x:any)=><option key={x.id} value={x.id}>Audio ad voiceover</option>)}</select><div className="grid gap-2 sm:grid-cols-2"><button className="btn-ghost" onClick={()=>onGenerateVideo(audioId,"storyboard")} disabled={a.status==="needs_review"} title="Free animated slideshow made from the script">Slideshow video</button><button className="btn-dark" onClick={()=>onGenerateVideo(audioId,"ai")} disabled={a.status==="needs_review"||!aiVideo} title={aiVideo?"Real AI-generated footage from the script (paid)":"Needs a Gemini key on the backend"}>AI video</button></div>{!aiVideo&&<p className="mt-2 text-[11px] text-mute">AI video needs a Gemini key on the backend.</p>}{!audioAssets.length&&<p className="mt-2 text-[11px] text-mute">To add a voiceover, generate one from the Audio ad editor first (needs a Gemini key).</p>}</div>}
+    {a.platform==="reels"&&<div className="mb-4 rounded-xl bg-paper p-3"><label className="mb-1 block text-xs font-medium" htmlFor={`reel-audio-${a.id}`}>Voiceover for the video</label><select id={`reel-audio-${a.id}`} className="inp mb-2 py-2 text-sm" value={audioId} onChange={e=>setAudioId(e.target.value)}><option value="">No voiceover</option>{audioAssets.map((x:any)=><option key={x.id} value={x.id}>Audio ad voiceover</option>)}</select><div className="grid gap-2 sm:grid-cols-2"><button className="btn-ghost" onClick={()=>onGenerateVideo(audioId,"storyboard")} disabled={a.status==="needs_review"} title="Free animated slideshow made from the script">Slideshow video</button><button className="btn-dark" onClick={()=>onGenerateVideo(audioId,"ai")} disabled={a.status==="needs_review"||!aiVideo} title={aiVideo?"Real AI-generated footage from the script (paid)":"Needs a Gemini key on the backend"}>AI video</button></div>{!aiVideo&&<p className="mt-2 text-[11px] text-mute">AI video needs a Gemini key on the backend.</p>}{!audioAssets.length&&<p className="mt-2 text-[11px] text-mute">To add a voiceover, choose Generate voiceover on the Audio ad card first.</p>}</div>}
+    {a.platform === "audio" && <div className="mb-4 rounded-xl bg-paper p-3">
+      {a.audio && <div className="mb-3"><audio controls preload="metadata" crossOrigin="use-credentials" className="w-full" src={`${API}${a.audio}?v=${voiceTake}`} aria-label="Audio ad voiceover" /><button className="mt-2 text-xs font-semibold text-ultra hover:underline" onClick={onDownloadVoiceover}>Download WAV</button></div>}
+      <button className={`${a.audio ? "btn-ghost" : "btn-dark"} w-full`} onClick={onGenerateVoiceover} disabled={!voiceEnabled || busy || !a.text}>{a.audio ? "Generate voiceover again" : "Generate voiceover"}</button>
+      <p className="mt-2 text-[11px] text-mute">{!voiceEnabled ? "Needs a Gemini key on the backend." : a.audio ? "Changed the script? Generate again so the audio matches." : "Reads the saved script aloud. Uses your Gemini key."}</p>
+    </div>}
     {a.platform === "instagram" && <div className="mb-4"><button className="btn-ghost w-full" onClick={onGenerateImages} disabled={!imageEnabled}>Generate carousel images</button>{!imageEnabled && <p className="mt-1 text-[11px] text-mute">Needs a Gemini key on the backend.</p>}</div>}
     {a.status === "error" && <p className="mb-3 rounded-xl bg-bad/10 px-3 py-2 text-sm text-bad">This piece failed to generate{a.error ? `: ${a.error}` : "."} Use Rewrite to try again.</p>}
     {a.status === "needs_review" && <p className="mb-3 rounded-xl bg-paper px-3 py-2 text-sm text-mute">The brief or strategy changed. Check this piece still fits, then approve it again.</p>}
@@ -674,7 +695,6 @@ function Editor({ a, onClose, onChange, regen, setBusy, setErr }: any) {
   const call = async (label: string, fn: () => Promise<void>) => { setBusy(label); try { await fn(); } catch (e: any) { setErr(e.message); } setBusy(""); };
   const refine = (mode: string) => call("Rewriting…", async () => { const r = await J(`/api/assets/${a.id}/refine`, "POST", { mode }); setTxt(r.text); setMsg("Suggestion loaded. Save it to keep it; your current version stays until you do."); });
   const save = () => call("Saving…", async () => { await J(`/api/assets/${a.id}`, "PUT", { text: txt }); await onChange(); setMsg("Saved as a new version."); });
-  const voice = () => call("Generating voiceover…", async () => { const r = await J(`/api/assets/${a.id}/voiceover`, "POST"); await onChange(); setMsg(r.message || "Voiceover generated. It will be included in the export."); });
   return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label={`Edit ${LABEL[a.platform]}`} onClick={(e) => e.target === e.currentTarget && onClose()}>
     <div className="grid max-h-[90vh] w-full max-w-5xl gap-6 overflow-auto rounded-2xl border border-rule bg-card p-6 shadow-2xl md:grid-cols-[1fr_250px] md:p-8">
       <div>
@@ -683,7 +703,7 @@ function Editor({ a, onClose, onChange, regen, setBusy, setErr }: any) {
         <textarea className="inp h-80 text-[15px] leading-relaxed" value={txt} onChange={(e) => setTxt(e.target.value)} aria-label="Content text" />
         {msg && <p className="mt-2 text-sm text-ultra">{msg}</p>}
         {a.critic?.improve && <p className="mt-2 rounded-lg bg-paper px-3 py-2 text-sm">Critic suggests: {a.critic.improve}</p>}
-        <div className="mt-5 flex flex-wrap gap-2"><button className="btn-primary" onClick={save} disabled={txt === a.text}>Save as new version</button><button className="btn-ghost" onClick={() => regen(a)}>Rewrite using critic notes</button>{a.platform === "audio" && <button className="btn-ghost" onClick={voice}>Generate voiceover</button>}<button className="btn-text ml-auto" onClick={onClose}>Close</button></div>
+        <div className="mt-5 flex flex-wrap gap-2"><button className="btn-primary" onClick={save} disabled={txt === a.text}>Save as new version</button><button className="btn-ghost" onClick={() => regen(a)}>Rewrite using critic notes</button><button className="btn-text ml-auto" onClick={onClose}>Close</button></div>
       </div>
       <aside className="border-t border-rule pt-5 md:border-l md:border-t-0 md:pl-6 md:pt-0">
         <h3 className="mb-3 text-sm font-semibold">Versions</h3>

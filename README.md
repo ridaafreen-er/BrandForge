@@ -41,7 +41,7 @@ For deployment, change each callback to the HTTPS backend URL, configure the sam
 
 Reels have two video options. **AI video** turns the Reel script into real generated footage with Gemini (`gemini-omni-1.2-flash` by default, about $0.07 per second at 720p, billed to `GEMINI_API_KEY`). **Slideshow video** is the free local storyboard renderer. It animates the script and scene copy into a branded video without a paid video API. It does not synthesize photoreal AI footage. A generated Audio Ad voiceover from the same campaign can be mixed into the Reel. New video exports require fresh asset approval before publishing.
 
-Reel MP4 exports can include a generated voiceover from the same campaign's Audio Ad asset. Generate the voiceover in the Audio Ad editor first; text-to-speech requires `GEMINI_API_KEY`.
+Reel MP4 exports can include a generated voiceover from the same campaign's Audio Ad asset. Generate the voiceover on the Audio Ad card first; text-to-speech requires `GEMINI_API_KEY`.
 
 ## Deployment
 

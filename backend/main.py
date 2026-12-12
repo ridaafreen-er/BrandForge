@@ -547,7 +547,7 @@ def generate_reel_video(aid: str, request: ReelVideoIn = ReelVideoIn()):
         if audio_asset.get("platform") != "audio": raise HTTPException(400, "Choose a generated Audio Ad voiceover.")
         if audio_asset.get("campaign_id") != asset.get("campaign_id"): raise HTTPException(400, "Choose an Audio Ad from this campaign.")
         audio_url = audio_asset.get("audio")
-        if not audio_url: raise HTTPException(400, "Generate the Audio Ad voiceover first. Open its editor and choose Generate voiceover.")
+        if not audio_url: raise HTTPException(400, "Generate the Audio Ad voiceover first. Choose Generate voiceover on the Audio ad card.")
         audio_path = f"{DATA}/media/{os.path.basename(audio_url)}"
         if not os.path.isfile(audio_path): raise HTTPException(404,"The Audio Ad voiceover file is missing; generate it again.")
     if request.mode not in ("storyboard", "ai"): raise HTTPException(400, "Choose storyboard or ai video mode.")
