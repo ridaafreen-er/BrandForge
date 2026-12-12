@@ -69,7 +69,10 @@ async def session_middleware(request: Request, call_next):
         if row: uid = row[0][0]
     token = current_user.set(uid)
     try:
-        public = request.method == "OPTIONS" or request.url.path in ("/api/status", "/api/auth/register", "/api/auth/login", "/api/auth/me", "/api/auth/logout")
+        public = request.method == "OPTIONS" or request.url.path in (
+            "/api/status", "/api/auth/register", "/api/auth/login", "/api/auth/me", "/api/auth/logout",
+            "/api/accounts/linkedin/callback", "/api/accounts/wordpress/callback",
+        )
         if request.url.path.startswith("/api/") and not public and not uid:
             return Response(json.dumps({"detail":"Sign in required."}), status_code=401, media_type="application/json")
         return await call_next(request)
@@ -195,11 +198,14 @@ def start_social_oauth(provider, authorization_url):
     return RedirectResponse(authorization_url(state),status_code=302)
 
 def consume_social_oauth_state(provider,state):
-    uid=current_user.get()
-    row=q("SELECT state FROM social_oauth_states WHERE state=? AND user_id=? AND provider=? AND expires>?",(state,uid,provider,__import__("time").time()))
-    if not row: return False
-    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM social_oauth_states WHERE state=?",(state,))
-    return True
+    with lock,sqlite3.connect(DB) as c:
+        row=c.execute(
+            "SELECT user_id FROM social_oauth_states WHERE state=? AND provider=? AND expires>?",
+            (state,provider,__import__("time").time()),
+        ).fetchone()
+        if not row: return None
+        c.execute("DELETE FROM social_oauth_states WHERE state=?",(state,))
+        return row[0]
 
 def save_social_account(platform,uid,account_id,account_name,token):
     cipher=token_cipher()
@@ -250,13 +256,14 @@ def connect_linkedin():
 @app.get("/api/accounts/linkedin/callback")
 def linkedin_callback(code: Optional[str]=None,state: Optional[str]=None,error: Optional[str]=None):
     if error or not code or not state: return frontend_redirect("linkedin_error")
-    if not consume_social_oauth_state("linkedin",state): return frontend_redirect("linkedin_state_error")
+    uid=consume_social_oauth_state("linkedin",state)
+    if not uid: return frontend_redirect("linkedin_state_error")
     try:
         token=LinkedIn.exchange_code(code,social_redirect_uri("linkedin"))
         member=LinkedIn.member_info(token["access_token"])
         if not member.get("sub"): raise RuntimeError("LinkedIn did not return the authorized member identity.")
         name=member.get("name") or member.get("given_name") or str(member["sub"])
-        save_social_account("linkedin",current_user.get(),member["sub"],name,token)
+        save_social_account("linkedin",uid,member["sub"],name,token)
         return frontend_redirect("linkedin_connected")
     except Exception as error:
         logging.exception("LinkedIn OAuth callback failed")
@@ -284,7 +291,8 @@ def connect_wordpress():
 @app.get("/api/accounts/wordpress/callback")
 def wordpress_callback(code: Optional[str]=None,state: Optional[str]=None,error: Optional[str]=None):
     if error or not code or not state: return frontend_redirect("wordpress_error")
-    if not consume_social_oauth_state("wordpress",state): return frontend_redirect("wordpress_state_error")
+    uid=consume_social_oauth_state("wordpress",state)
+    if not uid: return frontend_redirect("wordpress_state_error")
     try:
         token=WordPress.exchange_code(code,social_redirect_uri("wordpress"))
         access=token.get("access_token")
@@ -293,7 +301,7 @@ def wordpress_callback(code: Optional[str]=None,state: Optional[str]=None,error:
         account_id=account.get("ID") or token.get("user_id")
         if not account_id: raise RuntimeError("WordPress.com did not return the authorized account identity.")
         name=account.get("username") or account.get("display_name") or str(account_id)
-        save_social_account("wordpress",current_user.get(),account_id,name,token)
+        save_social_account("wordpress",uid,account_id,name,token)
         return frontend_redirect("wordpress_connected")
     except Exception as error:
         logging.exception("WordPress.com OAuth callback failed")
