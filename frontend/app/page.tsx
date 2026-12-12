@@ -42,6 +42,7 @@ const Icons: any = {
   dash: <I d={<><rect x="3" y="3" width="7" height="9" rx="1.5" /><rect x="14" y="3" width="7" height="5" rx="1.5" /><rect x="14" y="12" width="7" height="9" rx="1.5" /><rect x="3" y="16" width="7" height="5" rx="1.5" /></>} />,
   plug: <I d={<><path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0V7zM12 17v4" /></>} />,
   clock: <I d={<><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>} />,
+  help: <I d={<><circle cx="12" cy="12" r="9" /><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .8-1 1.7M12 17h.01" /></>} />,
   plus: <I d={<path d="M12 5v14M5 12h14" />} />,
   sun: <I d={<><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></>} />,
   moon: <I d={<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" />} />,
@@ -115,11 +116,12 @@ export default function App() {
   useEffect(()=>{
     const status=new URLSearchParams(window.location.search).get("oauth");
     if(!status)return;
-    const provider=status.startsWith("linkedin_")?"LinkedIn":status.startsWith("wordpress_")?"WordPress.com":status.startsWith("instagram_")?"Instagram":"X";
+    const provider=status.startsWith("linkedin_")?"LinkedIn":"WordPress.com";
     if(status.endsWith("_connected")){
       setView("accounts");
       J("/api/accounts").then((x:any)=>setAccounts(x.accounts)).catch((e:any)=>setErr(e.message));
-    }else setErr(`${provider} connection failed. Check the developer app callback URL, permissions, and backend settings, then review the backend logs.`);
+    }else if(status==="wordpress_no_site")setErr("WordPress.com approved the login but didn't say which site to use. Make sure your WordPress.com account has a site, then connect again and choose it on the approval screen.");
+    else setErr(`${provider} connection failed. Check the developer app callback URL, permissions, and backend settings, then review the backend logs.`);
     window.history.replaceState({},"",window.location.pathname);
   },[]);
   useEffect(() => { window.scrollTo({ top: 0 }); setNavOpen(false); }, [view]);
@@ -165,19 +167,12 @@ export default function App() {
   });
   const openHistory = () => run("Loading history…", async () => { setHistory(await J("/api/publishing/history")); setView("history"); });
   const simulate = (a: any, platform: string) => run("Creating preview…", async () => { await J(`/api/publish/${a.id}`, "POST", { platform }); setHistory(await J("/api/publishing/history")); setView("history"); });
-  const publishX = (a:any) => { if(!window.confirm("Publish this approved content to your connected X account now? X API usage credits may be charged."))return; run("Publishing to X…",async()=>{await J(`/api/publishing/x/${a.id}`,"POST",{text:a.text});setHistory(await J("/api/publishing/history"));setView("history")}); };
   const publishLinkedin = (a:any) => {
     const target_type=linkedinTarget;
     const target_id=target_type==="organization"?selectedLinkedinOrganization:undefined;
     if(target_type==="organization"&&!target_id){setErr("Select a LinkedIn organization page first.");return}
     if(!window.confirm(`Publish this approved post to your LinkedIn ${target_type==="member"?"profile":"organization page"}?`))return;
     run("Publishing to LinkedIn…",async()=>{await J(`/api/publishing/linkedin/${a.id}`,"POST",{text:a.text,target_type,target_id});setHistory(await J("/api/publishing/history"));setView("history")});
-  };
-  const hasMedia = (a:any) => Boolean(a.video || (a.meta?.slides||[]).some((s:any)=>s.image));
-  const publishInstagram = (a:any) => {
-    if(!hasMedia(a)){setErr("Instagram needs an image or video. Generate the carousel images or render the Reel video first.");return}
-    if(!window.confirm(`Publish this approved ${a.video?"Reel":"post"} to your Instagram account now?`))return;
-    run("Publishing to Instagram. Video can take a minute to process…",async()=>{await J(`/api/publishing/instagram/${a.id}`,"POST",{});setHistory(await J("/api/publishing/history"));setView("history")});
   };
   const publishWordpress = (a:any) => {
     if(!selectedWordpressSite){setErr("Select a WordPress.com site first.");return}
@@ -196,7 +191,7 @@ export default function App() {
   const palette: string[] = brand?.kit?.colors || cam?.ctx?.colors || [];
   const inFlow = STEPS.some((s) => s.id === stepOf(view));
   const flowName = cam?.plan?.name || brand?.kit?.brandName || form.brand_name || "New campaign";
-  const crumb = view === "home" ? ["Dashboard"] : view === "accounts" ? ["Accounts"] : view === "history" ? ["History"] : [flowName, STEPS.find((s) => s.id === stepOf(view))?.label];
+  const crumb = view === "home" ? ["Dashboard"] : view === "accounts" ? ["Accounts"] : view === "history" ? ["History"] : view === "guide" ? ["How it works"] : [flowName, STEPS.find((s) => s.id === stepOf(view))?.label];
 
   if (!authReady) return <main className="grid min-h-screen place-items-center"><Logo /></main>;
   if (!user) return <main><AuthPanel onSuccess={setUser} theme={theme} /></main>;
@@ -213,6 +208,7 @@ export default function App() {
       <NavItem id="home" label="Dashboard" icon={Icons.dash} onClick={() => setView("home")} />
       <NavItem id="accounts" label="Accounts" icon={Icons.plug} onClick={() => setView("accounts")} />
       <NavItem id="history" label="History" icon={Icons.clock} onClick={openHistory} />
+      <NavItem id="guide" label="How it works" icon={Icons.help} onClick={() => setView("guide")} />
     </nav>
     {(brand || inFlow) && <div>
       <div className="mb-2 flex items-center gap-2 px-3">
@@ -261,7 +257,7 @@ export default function App() {
           {err && <div role="alert" className="mx-auto mb-6 flex max-w-6xl items-start justify-between gap-4 rounded-xl border border-bad/30 bg-bad/5 px-4 py-3 text-sm text-bad"><span>{err}</span><button className="font-semibold" onClick={() => setErr("")}>Dismiss</button></div>}
           {busy && <div role="status" className="fixed bottom-24 left-1/2 z-50 -translate-x-1/2 overflow-hidden rounded-full bg-ink px-5 py-2.5 text-sm font-medium text-paper shadow-lg lg:ml-32"><span className="relative z-10">{busy}</span><span className="absolute inset-y-0 left-0 w-1/3 animate-sweep bg-paper/15" /></div>}
 
-          {view === "home" && <Dashboard user={user} campaigns={campaigns} history={history} accounts={accounts} cam={cam} brand={brand} onNew={newCampaign} onDemo={startDemo} onOpen={openCampaign} onResume={() => goStep(STEPS[Math.min(maxStep, 3)].id)} onAccounts={() => setView("accounts")} onHistory={openHistory} />}
+          {view === "home" && <Dashboard user={user} campaigns={campaigns} history={history} accounts={accounts} cam={cam} brand={brand} onNew={newCampaign} onDemo={startDemo} onOpen={openCampaign} onResume={() => goStep(STEPS[Math.min(maxStep, 3)].id)} onAccounts={() => setView("accounts")} onHistory={openHistory} onGuide={() => setView("guide")} />}
 
           {view === "brief" && <Page title={brand ? "Edit your brief" : "New campaign brief"} lead="Three short steps. Everything the campaign writes comes from this.">
             <div className="grid gap-6 xl:grid-cols-[1fr_340px]">
@@ -395,10 +391,10 @@ export default function App() {
             </ActionBar>
           </Page>}
 
-          {view === "publish" && cam && <Page title="Publish" lead="Send approved pieces to your connected accounts. You'll confirm before anything goes live. Accounts that aren't connected get a preview instead.">
+          {view === "publish" && cam && <Page title="Publish" lead="Send approved pieces to your connected accounts. You'll confirm before anything goes live. Accounts that aren't connected get a preview instead. For Instagram, Reels and X, copy or download the content and post it yourself.">
             <div className="panel mb-6 p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap gap-2">{["linkedin", "wordpress", "x", "instagram"].map((p) => <span key={p} className="chip gap-2"><span className={`h-2 w-2 rounded-full ${connected(p) ? "bg-ok" : "bg-rule"}`} />{LABEL[p]}<span className="text-mute">{connected(p) ? "live" : "preview only"}</span></span>)}</div>
+                <div className="flex flex-wrap gap-2">{["linkedin", "wordpress"].map((p) => <span key={p} className="chip gap-2"><span className={`h-2 w-2 rounded-full ${connected(p) ? "bg-ok" : "bg-rule"}`} />{LABEL[p]}<span className="text-mute">{connected(p) ? "live" : "preview only"}</span></span>)}</div>
                 <button className="btn-text" onClick={() => setView("accounts")}>Manage accounts</button>
               </div>
               {(connected("linkedin") || connected("wordpress")) && <div className="mt-5 grid gap-4 border-t border-rule pt-5 md:grid-cols-2">
@@ -413,20 +409,19 @@ export default function App() {
               <div className="flex flex-wrap content-start gap-2 lg:max-w-[460px] lg:justify-end">
                 {connected("linkedin") ? <button className="btn-primary" disabled={linkedinTarget==="organization"&&!selectedLinkedinOrganization} onClick={()=>publishLinkedin(a)}>Publish to LinkedIn</button> : <button className="btn-ghost" onClick={()=>simulate(a,"linkedin")}>Preview LinkedIn</button>}
                 {connected("wordpress") ? <button className="btn-primary" disabled={!selectedWordpressSite} onClick={()=>publishWordpress(a)}>Publish to WordPress</button> : <button className="btn-ghost" onClick={()=>simulate(a,"wordpress")}>Preview WordPress</button>}
-                {connected("x") ? <button className="btn-primary" onClick={()=>publishX(a)}>Publish to X</button> : <button className="btn-ghost" onClick={()=>simulate(a,"x")}>Preview X</button>}
-                {connected("instagram") && ["instagram","reels"].includes(a.platform) ? <button className="btn-primary" disabled={!hasMedia(a)} title={hasMedia(a)?undefined:"Generate images or render the video first"} onClick={()=>publishInstagram(a)}>Publish to Instagram</button> : <button className="btn-ghost" onClick={()=>simulate(a,"instagram")}>Preview Instagram</button>}
               </div>}
             </li>)}</ul>
             <ActionBar back={["Back to review", () => setView("board")]}><button className="btn-ghost" onClick={openHistory}>View history</button></ActionBar>
           </Page>}
 
+          {view === "guide" && <Guide onNew={newCampaign} onDemo={startDemo} onAccounts={() => setView("accounts")} />}
+
           {view === "accounts" && <Page title="Accounts" lead="Connect the places you publish to. Tokens are encrypted on the server, and nothing posts without your confirmation.">
-            <div className="grid gap-4 md:grid-cols-2">{["linkedin","wordpress","x","instagram"].map(p=>{const a=accounts.find((x:any)=>x.platform===p);const live=true;
+            <div className="grid gap-4 md:grid-cols-2">{["linkedin","wordpress"].map(p=>{const a=accounts.find((x:any)=>x.platform===p);const live=true;
               return <div key={p} className="panel flex flex-col p-6">
-                <div className="flex items-start justify-between gap-3"><div><h2 className="font-display text-lg font-semibold">{LABEL[p] || "Instagram"}</h2>{a?.account_name && <p className="text-sm">Signed in as <b>{a.account_name}</b></p>}</div><span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ${a?.connected ? "bg-ok/10 text-ok" : "bg-paper text-mute"}`}>{a?.connected ? "Connected" : "Not connected"}</span></div>
-                <p className="mt-3 text-sm text-mute">{p === "instagram" ? "Posts carousels and Reels to an Instagram professional (business or creator) account." : p === "linkedin" ? "Posts to your profile, or to organization pages you administer." : p === "wordpress" ? "Posts to a WordPress.com site you choose." : "Posts text and Reel videos. May use X API credits."}</p>
+                <div className="flex items-start justify-between gap-3"><div><h2 className="font-display text-lg font-semibold">{LABEL[p]}</h2>{a?.account_name && <p className="text-sm">Signed in as <b>{a.account_name}</b></p>}</div><span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ${a?.connected ? "bg-ok/10 text-ok" : "bg-paper text-mute"}`}>{a?.connected ? "Connected" : "Not connected"}</span></div>
+                <p className="mt-3 text-sm text-mute">{p === "linkedin" ? "Posts to your profile, or to organization pages you administer." : "Posts to the WordPress.com site you choose when connecting."}</p>
                 {live && a?.unavailable_reason && !a?.authorization_available && <p className="mt-3 rounded-lg bg-paper px-3 py-2 text-xs text-mute">Setup needed on the server: {a.unavailable_reason}</p>}
-                {a?.publish_note && <p className="mt-3 rounded-lg bg-paper px-3 py-2 text-xs text-mute">{a.publish_note}</p>}
                 {p==="linkedin"&&linkedinOrganizations.length>0&&<p className="mt-2 text-xs text-mute">{linkedinOrganizations.length} organization page(s) available.</p>}
                 {p==="wordpress"&&wordpressSites.length>0&&<p className="mt-2 text-xs text-mute">{wordpressSites.length} site(s) available.</p>}
                 {live && <div className="mt-auto flex gap-2 pt-5">{a?.connected&&<button className="btn-text" onClick={()=>run(`Disconnecting ${LABEL[p]}…`,async()=>{await J(`/api/accounts/${p}`,"DELETE");setAccounts(await J("/api/accounts").then(x=>x.accounts))})}>Disconnect</button>}<button className={`ml-auto ${a?.connected ? "btn-ghost" : "btn-dark"}`} disabled={!a?.authorization_available} onClick={()=>{window.location.href=`${API}/api/accounts/${p}/connect`}}>{a?.connected?"Reconnect":`Connect ${LABEL[p]}`}</button></div>}
@@ -473,7 +468,7 @@ function Stat({ label, value, sub, bar }: any) {
 }
 
 /* ---------- dashboard ---------- */
-function Dashboard({ user, campaigns, history, accounts, cam, brand, onNew, onDemo, onOpen, onResume, onAccounts, onHistory }: any) {
+function Dashboard({ user, campaigns, history, accounts, cam, brand, onNew, onDemo, onOpen, onResume, onAccounts, onHistory, onGuide }: any) {
   const hour = new Date().getHours();
   const hello = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
   const totalAssets = campaigns.reduce((s: number, c: any) => s + c.assets, 0);
@@ -499,6 +494,7 @@ function Dashboard({ user, campaigns, history, accounts, cam, brand, onNew, onDe
         <h2 className="font-display text-3xl font-semibold leading-tight tracking-tight">One brief in. A whole campaign out.</h2>
         <p className="mt-4 max-w-md leading-relaxed text-mute">Describe your brand once. BrandForge builds a brand kit, plans the campaign, writes a piece for every channel, and scores each against your voice.</p>
         <div className="mt-7 flex flex-wrap gap-3"><button className="btn-primary px-5 py-3" onClick={onNew}>Start a brief</button><button className="btn-ghost px-5 py-3" onClick={onDemo}>Try a sample brand</button></div>
+        <button className="mt-4 text-sm font-medium text-ultra hover:underline" onClick={onGuide}>See how it works</button>
       </div>
       <Specimen />
     </div> :
@@ -516,7 +512,7 @@ function Dashboard({ user, campaigns, history, accounts, cam, brand, onNew, onDe
       <div className="space-y-6">
         <section className="panel p-5">
           <div className="mb-3 flex items-center justify-between"><h2 className="font-display text-sm font-semibold">Accounts</h2><button className="text-sm font-medium text-ultra hover:underline" onClick={onAccounts}>Manage</button></div>
-          <ul className="space-y-2.5">{["linkedin", "wordpress", "x", "instagram"].map((p) => { const a = accounts.find((x: any) => x.platform === p); return <li key={p} className="flex items-center justify-between text-sm"><span className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${a?.connected ? "bg-ok" : "bg-rule"}`} />{LABEL[p]}</span><span className="text-mute">{a?.connected ? a.account_name || "Connected" : "Not connected"}</span></li>; })}</ul>
+          <ul className="space-y-2.5">{["linkedin", "wordpress"].map((p) => { const a = accounts.find((x: any) => x.platform === p); return <li key={p} className="flex items-center justify-between text-sm"><span className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${a?.connected ? "bg-ok" : "bg-rule"}`} />{LABEL[p]}</span><span className="text-mute">{a?.connected ? a.account_name || "Connected" : "Not connected"}</span></li>; })}</ul>
           {!connectedN && <p className="mt-4 text-xs text-mute">Without a connected account you can still create previews of every post.</p>}
         </section>
         <section className="panel p-5">
@@ -527,6 +523,50 @@ function Dashboard({ user, campaigns, history, accounts, cam, brand, onNew, onDe
       </div>
     </div>}
   </div>;
+}
+
+/* ---------- guide ---------- */
+const GUIDE_STEPS = [
+  ["Fill in the brief", "Describe your brand, what you're promoting, who it's for and how it should sound. Pick the channels you want."],
+  ["Approve the brand kit", "BrandForge turns the brief into a voice, palette and content pillars. Change the brief if something is off. Nothing is written until you approve."],
+  ["Check the strategy", "See the big idea, key message and call to action. Edit them, then choose Write the content."],
+  ["Review the content", "Every piece gets a brand fit score out of 10. Edit it, rewrite it, or restore an older version, then approve the ones you like."],
+  ["Publish or download", "Send approved pieces to LinkedIn or WordPress.com, or download the whole campaign as a .zip."],
+];
+const GUIDE_CHANNELS = [
+  ["LinkedIn post", "Publish from BrandForge"],
+  ["Blog article", "Publish to WordPress.com"],
+  ["Instagram carousel", "Copy or download, then post it yourself"],
+  ["Reel script and video", "Copy or download, then post it yourself"],
+  ["X post", "Copy, then post it yourself"],
+  ["Audio ad script and voiceover", "Copy or download"],
+];
+const GUIDE_FAQ = [
+  ["Will anything post without asking me?", "No. You approve each piece first, then confirm again before it goes live."],
+  ["What does Preview do?", "It adds a practice entry to your History. Nothing is sent to the account."],
+  ["Why do my approved pieces need another look?", "You changed the brief, brand kit or strategy after approving them. Check they still fit, then approve them again."],
+  ["Why does it say Demo engine?", "No AI key is set on the server, so content comes from templates instead of an AI model."],
+  ["Does anything cost money?", "Slideshow videos are free. AI video is billed to the Gemini key on the server, and you're asked to confirm first. Other AI features use the server's AI keys, which may have their own charges."],
+];
+function Guide({ onNew, onDemo, onAccounts }: any) {
+  return <Page title="How BrandForge works" lead="Write one brief and get a full campaign: a brand kit, a strategy, and content for up to six channels, all in your brand's voice.">
+    <div className="mb-10 flex flex-wrap gap-3"><button className="btn-primary" onClick={onNew}>Start a campaign</button><button className="btn-ghost" onClick={onDemo}>Try a sample brand</button></div>
+    <section className="mb-10"><h2 className="mb-4 font-display text-lg font-semibold">From brief to published</h2>
+      <ol className="panel divide-y divide-rule">{GUIDE_STEPS.map(([t, d], i) => <li key={t} className="flex gap-4 p-5"><span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-ultra text-xs font-bold text-white" aria-hidden>{i + 1}</span><div><h3 className="font-semibold">{t}</h3><p className="mt-1 max-w-2xl leading-relaxed text-mute">{d}</p></div></li>)}</ol>
+    </section>
+    <div className="mb-10 grid items-start gap-6 lg:grid-cols-2">
+      <section><h2 className="mb-4 font-display text-lg font-semibold">What you get</h2>
+        <dl className="panel divide-y divide-rule px-5">{GUIDE_CHANNELS.map(([c, h]) => <div key={c} className="flex flex-wrap justify-between gap-x-4 gap-y-1 py-3 text-sm"><dt className="font-semibold">{c}</dt><dd className="text-mute">{h}</dd></div>)}</dl>
+      </section>
+      <section><h2 className="mb-4 font-display text-lg font-semibold">Finding your way around</h2>
+        <dl className="panel divide-y divide-rule px-5">{[["Dashboard", "Your campaigns, progress and recent activity. Open any campaign to continue it."], ["Accounts", "Connect or disconnect LinkedIn and WordPress.com."], ["History", "Everything you've published or previewed, with links to live posts."], ["Campaign steps", "Once you start a campaign, its five steps appear in the menu. Each one unlocks as you go."]].map(([c, h]) => <div key={c} className="py-3 text-sm"><dt className="font-semibold">{c}</dt><dd className="mt-0.5 text-mute">{h}</dd></div>)}</dl>
+        <button className="btn-ghost mt-4" onClick={onAccounts}>Connect an account</button>
+      </section>
+    </div>
+    <section><h2 className="mb-4 font-display text-lg font-semibold">Common questions</h2>
+      <div className="panel divide-y divide-rule">{GUIDE_FAQ.map(([question, answer]) => <details key={question} className="px-5 py-4"><summary className="cursor-pointer font-medium">{question}</summary><p className="mt-2 max-w-2xl text-mute">{answer}</p></details>)}</div>
+    </section>
+  </Page>;
 }
 
 function BriefPreview({ form }: any) {

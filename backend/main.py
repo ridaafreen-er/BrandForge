@@ -1,4 +1,4 @@
-import os, io, json, uuid, zipfile, sqlite3, threading, mimetypes, hashlib, hmac, secrets, re, base64, logging
+import os, io, json, uuid, zipfile, sqlite3, threading, mimetypes, hashlib, hmac, secrets, re, logging
 from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -9,10 +9,8 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 import agents as A
 import video as V
-import x_platform as X
 import linkedin_platform as LinkedIn
 import wordpress_platform as WordPress
-import instagram_platform as Instagram
 from cryptography.fernet import Fernet
 
 DATA = os.getenv("DATA_DIR", "./data"); os.makedirs(DATA + "/media", exist_ok=True)
@@ -28,9 +26,6 @@ with sqlite3.connect(DB) as c:
     if "user_id" not in cols: c.execute("ALTER TABLE docs ADD COLUMN user_id TEXT")
     c.execute("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,email TEXT UNIQUE,password_hash TEXT,created TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,user_id TEXT,expires REAL)")
-    c.execute("CREATE TABLE IF NOT EXISTS oauth_states(state TEXT PRIMARY KEY,user_id TEXT,verifier TEXT,expires REAL)")
-    c.execute("CREATE TABLE IF NOT EXISTS x_accounts(user_id TEXT PRIMARY KEY,x_user_id TEXT,username TEXT,access_enc TEXT,refresh_enc TEXT,expires REAL,created TEXT)")
-    c.execute("CREATE TABLE IF NOT EXISTS x_publish_jobs(user_id TEXT,asset_id TEXT,status TEXT,post_id TEXT,url TEXT,created TEXT,PRIMARY KEY(user_id,asset_id))")
     c.execute("CREATE TABLE IF NOT EXISTS social_oauth_states(state TEXT PRIMARY KEY,user_id TEXT,provider TEXT,expires REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS social_accounts(platform TEXT,user_id TEXT,account_id TEXT,account_name TEXT,access_enc TEXT,refresh_enc TEXT,expires REAL,created TEXT,PRIMARY KEY(platform,user_id))")
     c.execute("CREATE TABLE IF NOT EXISTS social_publish_jobs(platform TEXT,user_id TEXT,asset_id TEXT,target_id TEXT,status TEXT,post_id TEXT,url TEXT,created TEXT,PRIMARY KEY(platform,user_id,asset_id,target_id))")
@@ -132,41 +127,35 @@ class Brief(BaseModel):
 
 @app.get("/api/status")
 def status(): return {"engine": A.engine_name(), "llm": A.provider(), "voice": bool(os.getenv("GEMINI_API_KEY")), "images": bool(os.getenv("GEMINI_API_KEY")), "video": True, "video_mode": "free_storyboard_renderer",
-    "ai_video": bool(os.getenv("GEMINI_API_KEY")), "ai_video_model": os.getenv("GEMINI_VIDEO_MODEL", A.VIDEO_MODEL_DEFAULT), "public_media": bool(os.getenv("PUBLIC_BASE_URL"))}
+    "ai_video": bool(os.getenv("GEMINI_API_KEY")), "ai_video_model": os.getenv("GEMINI_VIDEO_MODEL", A.VIDEO_MODEL_DEFAULT)}
 
 @app.get("/api/accounts")
 def accounts():
     providers = {
-        "instagram": (("INSTAGRAM_CLIENT_ID", "INSTAGRAM_CLIENT_SECRET"), "INSTAGRAM_REDIRECT_URI"),
         "linkedin": (("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"), "LINKEDIN_REDIRECT_URI"),
-        "x": (("X_CLIENT_ID", "X_CLIENT_SECRET"), "X_REDIRECT_URI"),
         "wordpress": (("WORDPRESS_CLIENT_ID", "WORDPRESS_CLIENT_SECRET"), "WORDPRESS_REDIRECT_URI"),
     }
     configured = {
         p: all(os.getenv(k) for k in (keys if isinstance(keys, tuple) else (keys,)))
         for p, (keys, _) in providers.items()
     }
-    uid=current_user.get(); xrow=q("SELECT username FROM x_accounts WHERE user_id=?",(uid,))
+    uid=current_user.get()
     linked_row=q("SELECT account_name FROM social_accounts WHERE platform='linkedin' AND user_id=?",(uid,))
     wordpress_row=q("SELECT account_name FROM social_accounts WHERE platform='wordpress' AND user_id=?",(uid,))
-    instagram_row=q("SELECT account_name FROM social_accounts WHERE platform='instagram' AND user_id=?",(uid,))
     encryption_ready=bool(os.getenv("TOKEN_ENCRYPTION_KEY"))
-    x_ready=configured["x"] and bool(os.getenv("X_REDIRECT_URI")) and encryption_ready
     linkedin_ready=configured["linkedin"] and bool(os.getenv("LINKEDIN_REDIRECT_URI")) and encryption_ready
     wordpress_ready=configured["wordpress"] and bool(os.getenv("WORDPRESS_REDIRECT_URI")) and encryption_ready
-    instagram_ready=configured["instagram"] and bool(os.getenv("INSTAGRAM_REDIRECT_URI")) and encryption_ready
-    ready={"linkedin":linkedin_ready,"x":x_ready,"wordpress":wordpress_ready,"instagram":instagram_ready}
-    rows={"linkedin":linked_row,"x":xrow,"wordpress":wordpress_row,"instagram":instagram_row}
+    ready={"linkedin":linkedin_ready,"wordpress":wordpress_ready}
+    rows={"linkedin":linked_row,"wordpress":wordpress_row}
     result=[]
     for p in providers:
         row=rows.get(p)
         connected=bool(row)
         result.append({"platform":p,"connected":connected,"authorization":"Authorized" if connected else "Not connected",
-            "account_name":(("@"+row[0][0]) if p in ("x","instagram") else row[0][0]) if connected else None,
+            "account_name":row[0][0] if connected else None,
             "oauth_configured":configured[p],
             "authorization_available":ready.get(p,False),
-            "unavailable_reason":None if ready.get(p) else "OAuth credentials, redirect URI, or token encryption key are not configured.",
-            "publish_note":"Set PUBLIC_BASE_URL to a public HTTPS address for this backend so Instagram can fetch your media." if p=="instagram" and not os.getenv("PUBLIC_BASE_URL") else None})
+            "unavailable_reason":None if ready.get(p) else "OAuth credentials, redirect URI, or token encryption key are not configured."})
     return {"mode":"live","accounts":result}
 
 def token_cipher():
@@ -174,11 +163,6 @@ def token_cipher():
     if not key: raise HTTPException(503,"Set TOKEN_ENCRYPTION_KEY on the backend before connecting social accounts.")
     try: return Fernet(key.encode())
     except Exception: raise HTTPException(503,"TOKEN_ENCRYPTION_KEY must be a valid Fernet key.")
-
-def x_redirect_uri():
-    value=os.getenv("X_REDIRECT_URI")
-    if not value: raise HTTPException(503,"Set X_REDIRECT_URI on the backend.")
-    return value
 
 def frontend_redirect(status):
     base=os.getenv("FRONTEND_URL") or os.getenv("CORS_ORIGINS","http://localhost:3000").split(",")[0].strip()
@@ -221,14 +205,6 @@ def social_access_token(platform,uid):
     if not row: raise HTTPException(409,f"Connect your {platform.title()} account first.")
     access_enc,refresh_enc,expires=row[0]
     now=__import__("time").time()
-    if platform=="instagram" and expires and now<expires<now+7*86400:
-        # Long-lived Instagram tokens last ~60 days; renew them in their last week.
-        try:
-            current=token_cipher().decrypt(access_enc.encode()).decode(); renewed=Instagram.refresh_token(current)
-            row2=q("SELECT account_id,account_name FROM social_accounts WHERE platform='instagram' AND user_id=?",(uid,))[0]
-            save_social_account("instagram",uid,row2[0],row2[1],renewed); return renewed["access_token"]
-        except Exception:
-            logging.exception("Instagram token refresh failed; using the current token")
     if not expires or expires>now+90:
         return token_cipher().decrypt(access_enc.encode()).decode()
     if platform=="linkedin" and refresh_enc:
@@ -297,141 +273,28 @@ def wordpress_callback(code: Optional[str]=None,state: Optional[str]=None,error:
         token=WordPress.exchange_code(code,social_redirect_uri("wordpress"))
         access=token.get("access_token")
         if not access: raise RuntimeError("WordPress.com did not return an access token.")
-        account=WordPress.user_info(access)
-        account_id=account.get("ID") or token.get("user_id")
-        if not account_id: raise RuntimeError("WordPress.com did not return the authorized account identity.")
-        name=account.get("username") or account.get("display_name") or str(account_id)
-        save_social_account("wordpress",uid,account_id,name,token)
+        # A "posts" token covers only the site the user picked, which the token response identifies.
+        site_id=str(token.get("blog_id") or "")
+        if site_id in ("","0"):
+            logging.error("WordPress.com returned no site: %s",{k:token.get(k) for k in ("blog_id","blog_url","scope","token_type")})
+            return frontend_redirect("wordpress_no_site")
+        name=(token.get("blog_url") or site_id).split("://",1)[-1].rstrip("/")
+        save_social_account("wordpress",uid,site_id,name,token)
         return frontend_redirect("wordpress_connected")
     except Exception as error:
         logging.exception("WordPress.com OAuth callback failed")
         return frontend_redirect("wordpress_error")
 
+def wordpress_account_sites(uid):
+    return [{"id":row[0],"name":row[1]} for row in q("SELECT account_id,account_name FROM social_accounts WHERE platform='wordpress' AND user_id=?",(uid,))]
+
 @app.get("/api/accounts/wordpress/sites")
-def wordpress_sites():
-    access=social_access_token("wordpress",current_user.get())
-    try: return {"sites":WordPress.sites(access)}
-    except Exception as error:
-        raise HTTPException(502,f"Could not load WordPress.com sites: {error}") from error
+def wordpress_sites(): return {"sites":wordpress_account_sites(current_user.get())}
 
 @app.delete("/api/accounts/wordpress")
 def disconnect_wordpress():
     with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM social_accounts WHERE platform='wordpress' AND user_id=?",(current_user.get(),))
     return {"ok":True}
-
-@app.get("/api/accounts/instagram/connect")
-def connect_instagram():
-    if not all(os.getenv(k) for k in ("INSTAGRAM_CLIENT_ID","INSTAGRAM_CLIENT_SECRET")):
-        raise HTTPException(503,"Set INSTAGRAM_CLIENT_ID and INSTAGRAM_CLIENT_SECRET on the backend.")
-    token_cipher(); redirect=social_redirect_uri("instagram")
-    return start_social_oauth("instagram",lambda state: Instagram.authorization_url(os.environ["INSTAGRAM_CLIENT_ID"],redirect,state))
-
-@app.get("/api/accounts/instagram/callback")
-def instagram_callback(code: Optional[str]=None,state: Optional[str]=None,error: Optional[str]=None):
-    if error or not code or not state: return frontend_redirect("instagram_error")
-    if not consume_social_oauth_state("instagram",state): return frontend_redirect("instagram_state_error")
-    try:
-        token=Instagram.exchange_code(code,social_redirect_uri("instagram"))
-        if not token.get("access_token"): raise RuntimeError("Instagram did not return a long-lived token.")
-        who=Instagram.me(token["access_token"])
-        if not who.get("user_id") or not who.get("username"): raise RuntimeError("Instagram did not return the authorized account identity.")
-        save_social_account("instagram",current_user.get(),who["user_id"],who["username"],token)
-        return frontend_redirect("instagram_connected")
-    except Exception:
-        logging.exception("Instagram OAuth callback failed")
-        return frontend_redirect("instagram_error")
-
-@app.delete("/api/accounts/instagram")
-def disconnect_instagram():
-    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM social_accounts WHERE platform='instagram' AND user_id=?",(current_user.get(),))
-    return {"ok":True}
-
-@app.get("/api/accounts/x/connect")
-def connect_x():
-    if not os.getenv("X_CLIENT_ID"): raise HTTPException(503,"Set X_CLIENT_ID on the backend.")
-    token_cipher(); redirect=x_redirect_uri(); uid=current_user.get()
-    state=secrets.token_urlsafe(32); verifier=secrets.token_urlsafe(64)
-    challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-    with lock, sqlite3.connect(DB) as c:
-        c.execute("DELETE FROM oauth_states WHERE expires<?",(__import__("time").time(),))
-        c.execute("INSERT INTO oauth_states VALUES(?,?,?,?)",(state,uid,verifier,__import__("time").time()+600))
-    return RedirectResponse(X.oauth_authorize_url(os.environ["X_CLIENT_ID"],redirect,state,challenge),status_code=302)
-
-@app.get("/api/accounts/x/callback")
-def x_callback(code: Optional[str]=None,state: Optional[str]=None,error: Optional[str]=None):
-    uid=current_user.get()
-    if error or not code or not state: return frontend_redirect("x_error")
-    row=q("SELECT verifier FROM oauth_states WHERE state=? AND user_id=? AND expires>?",(state,uid,__import__("time").time()))
-    if not row: return frontend_redirect("x_state_error")
-    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM oauth_states WHERE state=?",(state,))
-    try:
-        redirect=x_redirect_uri(); token=X.exchange_code(code,row[0][0],redirect)
-        access=token["access_token"]; who=X.user_me(access); cipher=token_cipher()
-        if not who.get("id") or not who.get("username"): raise RuntimeError("X did not return the authorized account identity.")
-        refresh=token.get("refresh_token",""); expires=__import__("time").time()+int(token.get("expires_in",7200))
-        with lock,sqlite3.connect(DB) as c:
-            c.execute("INSERT INTO x_accounts VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET x_user_id=excluded.x_user_id,username=excluded.username,access_enc=excluded.access_enc,refresh_enc=excluded.refresh_enc,expires=excluded.expires,created=excluded.created",
-                (uid,who["id"],who["username"],cipher.encrypt(access.encode()).decode(),cipher.encrypt(refresh.encode()).decode() if refresh else "",expires,datetime.utcnow().isoformat()))
-        return frontend_redirect("x_connected")
-    except Exception:
-        return frontend_redirect("x_error")
-
-@app.delete("/api/accounts/x")
-def disconnect_x():
-    uid=current_user.get(); row=q("SELECT refresh_enc FROM x_accounts WHERE user_id=?",(uid,))
-    if row and row[0][0]:
-        try: X.revoke_token(token_cipher().decrypt(row[0][0].encode()).decode(),os.getenv("X_CLIENT_ID",""),os.getenv("X_CLIENT_SECRET",""))
-        except Exception: pass
-    with lock,sqlite3.connect(DB) as c: c.execute("DELETE FROM x_accounts WHERE user_id=?",(uid,))
-    return {"ok":True}
-
-def x_access_token(uid):
-    row=q("SELECT access_enc,refresh_enc,expires FROM x_accounts WHERE user_id=?",(uid,))
-    if not row: raise HTTPException(409,"Connect your X account first.")
-    cipher=token_cipher(); access_enc,refresh_enc,expires=row[0]
-    if expires>__import__("time").time()+90: return cipher.decrypt(access_enc.encode()).decode()
-    if not refresh_enc: raise HTTPException(401,"X authorization expired. Reconnect your account.")
-    try:
-        old_refresh=cipher.decrypt(refresh_enc.encode()).decode(); renewed=X.refresh_token(old_refresh)
-        access=renewed["access_token"]; refresh=renewed.get("refresh_token",old_refresh)
-        with lock,sqlite3.connect(DB) as c:
-            c.execute("UPDATE x_accounts SET access_enc=?,refresh_enc=?,expires=? WHERE user_id=?",
-                (cipher.encrypt(access.encode()).decode(),cipher.encrypt(refresh.encode()).decode(),__import__("time").time()+int(renewed.get("expires_in",7200)),uid))
-        return access
-    except Exception: raise HTTPException(401,"Could not refresh X authorization. Reconnect your account.")
-
-class XPublishIn(BaseModel):
-    text: Optional[str] = None
-
-@app.post("/api/publishing/x/{aid}")
-def publish_to_x(aid: str, request: XPublishIn):
-    uid=current_user.get(); asset=get("asset",aid)
-    if not asset.get("approved"): raise HTTPException(400,"Approve this asset before publishing.")
-    text=(request.text if request.text is not None else asset.get("text","")).strip()
-    if not text: raise HTTPException(400,"X posts need text.")
-    video_path=None
-    if asset.get("platform")=="reels" and asset.get("video"):
-        video_path=f"{DATA}/media/{os.path.basename(asset['video'])}"
-        if not os.path.isfile(video_path): raise HTTPException(404,"Generated Reel video file is missing.")
-    access=x_access_token(uid)
-    with lock,sqlite3.connect(DB,timeout=15) as c:
-        prior=c.execute("SELECT status FROM x_publish_jobs WHERE user_id=? AND asset_id=?",(uid,aid)).fetchone()
-        if prior and prior[0] in ("publishing","published","unknown"):
-            raise HTTPException(409,"This asset already has an X publishing attempt. Duplicate posting is blocked.")
-        c.execute("INSERT INTO x_publish_jobs(user_id,asset_id,status,post_id,url,created) VALUES(?,?,?,NULL,NULL,?) ON CONFLICT(user_id,asset_id) DO UPDATE SET status='publishing',post_id=NULL,url=NULL,created=excluded.created",
-            (uid,aid,"publishing",datetime.utcnow().isoformat()))
-    try:
-        result=X.create_post(access,text,video_path); post_id=str((result.get("data") or {}).get("id") or "")
-        if not post_id: raise RuntimeError("X did not return a post ID; the result could not be confirmed.")
-        row=q("SELECT username FROM x_accounts WHERE user_id=?",(uid,)); handle=row[0][0] if row else "i"
-        url=f"https://x.com/{handle}/status/{post_id}"; created=datetime.utcnow().isoformat()
-        record={"id":uuid.uuid4().hex[:12],"asset_id":aid,"content":text,"platform":"x","account":"@"+handle,
-            "status":"Published","demo":False,"created":created,"url":url,"post_id":post_id}
-        with lock,sqlite3.connect(DB,timeout=15) as c: c.execute("UPDATE x_publish_jobs SET status='published',post_id=?,url=?,created=? WHERE user_id=? AND asset_id=?",(post_id,url,created,uid,aid))
-        put("publish",record["id"],record); return record
-    except Exception as e:
-        with lock,sqlite3.connect(DB,timeout=15) as c: c.execute("UPDATE x_publish_jobs SET status='unknown' WHERE user_id=? AND asset_id=?",(uid,aid))
-        raise HTTPException(502,f"X did not confirm the publishing result. Duplicate retries are blocked for safety. Details: {e}")
 
 @app.get("/api/publishing/history")
 def publishing_history(): return listing("publish")
@@ -509,9 +372,7 @@ def publish_to_wordpress(aid: str, request: SocialPublishIn):
     title=(request.title or f"{asset.get('platform','BrandForge').title()} — BrandForge").strip()
     if not title: raise HTTPException(400,"WordPress posts need a title.")
     access=social_access_token("wordpress",uid)
-    try: sites_=WordPress.sites(access)
-    except Exception as error: raise HTTPException(502,f"Could not verify WordPress.com site access: {error}") from error
-    site=next((item for item in sites_ if item["id"]==request.target_id),None)
+    site=next((item for item in wordpress_account_sites(uid) if item["id"]==request.target_id),None)
     if not site: raise HTTPException(403,"That site is not available to your WordPress.com account.")
     begin_social_publish("wordpress",uid,aid,site["id"])
     try:
@@ -520,73 +381,12 @@ def publish_to_wordpress(aid: str, request: SocialPublishIn):
     except Exception as error:
         fail_social_publish("wordpress",uid,aid,site["id"],error)
 
-# ---- Public, signed, short-lived media links (Instagram downloads media itself, without our session cookie) ----
-def _media_signature(name, expires):
-    secret=hashlib.sha256(("bf-media:"+(os.getenv("TOKEN_ENCRYPTION_KEY") or "")).encode()).digest()
-    return hmac.new(secret,f"{name}:{expires}".encode(),hashlib.sha256).hexdigest()
-
-def public_media_url(name, ttl=3600):
-    base=(os.getenv("PUBLIC_BASE_URL") or "").rstrip("/")
-    if not base.startswith("https://"):
-        raise HTTPException(503,"Set PUBLIC_BASE_URL to the public HTTPS address of this backend (for example your Render URL or a tunnel) so Instagram can download your media.")
-    name=os.path.basename(name); expires=int(__import__("time").time())+ttl
-    return f"{base}/public/media/{name}?expires={expires}&sig={_media_signature(name,expires)}"
-
-@app.get("/public/media/{name}")
-def public_media(name: str, expires: int, sig: str):
-    name=os.path.basename(name)
-    if not os.getenv("TOKEN_ENCRYPTION_KEY") or expires<__import__("time").time() or not hmac.compare_digest(sig,_media_signature(name,expires)):
-        raise HTTPException(403,"This media link is invalid or has expired.")
-    return media(name)
-
-def instagram_jpeg(path):
-    """Instagram accepts JPEG images only; convert generated PNG/WebP slides once and reuse."""
-    if path.lower().endswith((".jpg",".jpeg")): return os.path.basename(path)
-    jpg=os.path.splitext(path)[0]+".ig.jpg"
-    if not os.path.exists(jpg):
-        from PIL import Image as PILImage
-        with PILImage.open(path) as im: im.convert("RGB").save(jpg,"JPEG",quality=92)
-    return os.path.basename(jpg)
-
-def instagram_caption(text):
-    """Carousel and Reel scripts end with a CAPTION: block; post that rather than the whole script."""
-    marker=text.rfind("CAPTION:")
-    return (text[marker+len("CAPTION:"):] if marker>=0 else text).strip()
-
-@app.post("/api/publishing/instagram/{aid}")
-def publish_to_instagram(aid: str, request: SocialPublishIn):
-    uid=current_user.get(); asset=get("asset",aid)
-    if not asset.get("approved"): raise HTTPException(400,"Approve this asset before publishing.")
-    account=q("SELECT account_id,account_name FROM social_accounts WHERE platform='instagram' AND user_id=?",(uid,))
-    if not account: raise HTTPException(409,"Connect your Instagram account first.")
-    caption=instagram_caption(request.text if request.text is not None else asset.get("text",""))
-    video_url=None; image_urls=[]; ai_generated=False
-    if asset.get("video"):
-        path=f"{DATA}/media/{os.path.basename(asset['video'])}"
-        if not os.path.isfile(path): raise HTTPException(404,"The Reel video file is missing; render it again.")
-        video_url=public_media_url(path); ai_generated=(asset.get("video_versions") or [{}])[-1].get("mode","").startswith("ai")
-    else:
-        for slide in (asset.get("meta") or {}).get("slides",[]):
-            if slide.get("image"):
-                path=f"{DATA}/media/{os.path.basename(slide['image'])}"
-                if os.path.isfile(path): image_urls.append(public_media_url(instagram_jpeg(path)))
-    if not video_url and not image_urls:
-        raise HTTPException(400,"Instagram needs an image or video. Generate the carousel images or render the Reel video first.")
-    access=social_access_token("instagram",uid)
-    target_id=account[0][0]
-    begin_social_publish("instagram",uid,aid,target_id)
-    try:
-        media_id,url=Instagram.publish(access,target_id,caption,image_urls=image_urls,video_url=video_url,ai_generated=ai_generated)
-        return save_social_publish("instagram",uid,aid,target_id,media_id,url,"@"+account[0][1],caption)
-    except Exception as error:
-        fail_social_publish("instagram",uid,aid,target_id,error)
-
 @app.post("/api/publish/{aid}")
 def demo_publish(aid: str, request: dict):
     asset = get("asset", aid)
     if not asset.get("approved"): raise HTTPException(400, "Approve this asset before publishing.")
     platform = request.get("platform")
-    if platform not in ("instagram", "linkedin", "wordpress", "x"): raise HTTPException(400, "Unsupported destination.")
+    if platform not in ("linkedin", "wordpress"): raise HTTPException(400, "Unsupported destination.")
     record = {"id": uuid.uuid4().hex[:12], "asset_id": aid, "content": asset["text"], "platform": platform,
               "account": "No live account connected", "status": "DEMO — simulated", "demo": True,
               "created": datetime.utcnow().isoformat(), "url": None}

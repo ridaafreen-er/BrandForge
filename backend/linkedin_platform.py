@@ -8,7 +8,17 @@ import urllib.request
 API = "https://api.linkedin.com"
 AUTH = "https://www.linkedin.com/oauth/v2/authorization"
 TOKEN = "https://www.linkedin.com/oauth/v2/accessToken"
-SCOPES = "openid profile w_member_social w_organization_social r_organization_admin"
+MEMBER_SCOPES = "openid profile w_member_social"
+ORGANIZATION_SCOPES = "w_organization_social r_organization_admin"
+
+
+def organization_access():
+    """Organization scopes need LinkedIn Community Management approval; requesting them without it fails login."""
+    return os.getenv("LINKEDIN_ORGANIZATION_ACCESS", "false").lower() == "true"
+
+
+def scopes():
+    return f"{MEMBER_SCOPES} {ORGANIZATION_SCOPES}" if organization_access() else MEMBER_SCOPES
 
 
 def _request(url, method="GET", headers=None, body=None):
@@ -27,7 +37,7 @@ def authorization_url(client_id, redirect_uri, state):
         "response_type": "code",
         "client_id": client_id,
         "redirect_uri": redirect_uri,
-        "scope": SCOPES,
+        "scope": scopes(),
         "state": state,
     }
     return AUTH + "?" + urllib.parse.urlencode(params)
@@ -71,6 +81,8 @@ def member_info(access):
 
 
 def organizations(access):
+    if not organization_access():
+        return []
     query = urllib.parse.urlencode({
         "q": "roleAssignee",
         "role": "ADMINISTRATOR",

@@ -48,23 +48,6 @@ def exchange_code(code, redirect_uri):
     return _request(TOKEN, "POST", body=body)
 
 
-def sites(access):
-    result = _request(API + "/rest/v1.1/me/sites?number=100", access=access)
-    return [
-        {
-            "id": str(site["ID"]),
-            "name": site.get("name") or site.get("URL") or str(site["ID"]),
-            "url": site.get("URL"),
-        }
-        for site in result.get("sites", [])
-        if site.get("ID") is not None
-    ]
-
-
-def user_info(access):
-    return _request(API + "/rest/v1.1/me", access=access)
-
-
 def publish_post(access, site_id, title, content):
     url = f"{API}/rest/v1.1/sites/{urllib.parse.quote(str(site_id), safe='')}/posts/new"
     body = urllib.parse.urlencode({
