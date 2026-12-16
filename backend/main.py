@@ -392,10 +392,16 @@ def demo_publish(aid: str, request: dict):
               "created": datetime.utcnow().isoformat(), "url": None}
     put("publish", record["id"], record); return record
 
+def kit_inputs(brief):  # the parts of a brief that shape the kit and strategy; images don't
+    return {k: v for k, v in brief.items() if k not in ("logo", "product_image")}
+
+def plan_for(br):
+    return A.campaign_planner(br["kit"], br["brief"], [p for p in br["brief"]["platforms"] if p in A.PLATFORMS] or A.PLATFORMS)
+
 @app.post("/api/brand/analyze")
 def analyze(b: Brief):
     kit = A.brand_analyzer(b.model_dump()); bid = uuid.uuid4().hex[:10]
-    brand = {"id": bid, "brief": b.model_dump(), "kit": kit, "approved": False, "engine": A.engine_name(), "created": datetime.utcnow().isoformat()}
+    brand = {"id": bid, "brief": b.model_dump(), "kit": kit, "kit_brief": kit_inputs(b.model_dump()), "approved": False, "engine": A.engine_name(), "created": datetime.utcnow().isoformat()}
     put("brand", bid, brand); return brand
 
 @app.get("/api/brands")
@@ -420,9 +426,14 @@ def mark_campaign_review(cam, reason):
 def edit_brand(bid: str, brief: dict):
     br = get("brand", bid); changed = brief != br["brief"]
     br["brief"].update(brief)
-    if changed:
-        br["approved"] = False
-        for cam in listing("campaign", bid): mark_campaign_review(cam, "Brand brief changed")
+    inputs = kit_inputs(br["brief"]); stale = br.get("kit_brief") != inputs  # brands saved before kit_brief existed count as stale
+    if stale:
+        br["kit"] = A.brand_analyzer(br["brief"]); br["kit_brief"] = inputs; br["engine"] = A.engine_name()
+    if changed or stale:
+        br["approved"] = False; br["updated"] = datetime.utcnow().isoformat()
+        for cam in listing("campaign", bid):
+            if stale: cam["plan"] = plan_for(br); cam["ctx"] = A.make_ctx(br["kit"], cam["plan"])
+            mark_campaign_review(cam, "Brand brief changed")
     put("brand", bid, br); return br
 
 @app.post("/api/brand/{bid}/approve")
@@ -436,7 +447,7 @@ class CampaignIn(BaseModel):
 def create_campaign(i: CampaignIn):
     br = get("brand", i.brand_id)
     if not br["approved"]: raise HTTPException(400, "Approve the Brand Kit first.")
-    plan = A.campaign_planner(br["kit"], br["brief"], [p for p in br["brief"]["platforms"] if p in A.PLATFORMS] or A.PLATFORMS)
+    plan = plan_for(br)
     cid = uuid.uuid4().hex[:10]
     cam = {"id": cid, "brand_id": i.brand_id, "plan": plan, "ctx": A.make_ctx(br["kit"], plan), "status": "planned",
            "steps": {"brand": "done", "plan": "done"}, "engine": A.engine_name(), "created": datetime.utcnow().isoformat()}

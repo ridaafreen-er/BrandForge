@@ -9,6 +9,7 @@ const KIND: any = { instagram: "Carousel post", reels: "Short video script", lin
 const DEMO = { brand_name: "Brew & Bloom", product: "Cold brew coffee", audience: "College students", industry: "Cafe / Beverage", goal: "Launch our cold brew", campaign: "Cold Brew Launch",
   tone: "Playful, youthful, energetic", description: "A local cafe serving fresh, affordable coffee to busy students.", key_message: "Affordable cold brew for busy students.", avoid: "cheap", colors: "", website: "", platforms: PLATS };
 const EMPTY = { brand_name: "", product: "", audience: "", industry: "", goal: "", campaign: "", tone: "", description: "", key_message: "", avoid: "", colors: "", website: "", logo: "", product_image: "", platforms: PLATS };
+const briefEmpty = (f: any) => Object.entries(f).every(([k, v]) => k === "platforms" || !String(v ?? "").trim());
 const SAMPLE_COLORS = ["#2E5E4E", "#F4B860", "#F7E9D7", "#D9534F"];
 const STEPS = [{ id: "brief", label: "Brief" }, { id: "kit", label: "Brand kit" }, { id: "plan", label: "Strategy" }, { id: "content", label: "Content" }, { id: "publish", label: "Publish" }];
 const BRIEF_STEPS = [
@@ -284,14 +285,14 @@ export default function App() {
                   e.preventDefault();
                   if (briefStep < 2) return setBriefStep(briefStep + 1);
                   if (!form.platforms.length) return;
-                  brand ? run("Saving brief…", async () => { const b = await J(`/api/brand/${brand.id}`, "PUT", form); setBrand(b); if (cam) await refresh(); setView("kit"); }) : analyze();
+                  brand ? run("Saving brief and rebuilding your brand kit…", async () => { const b = await J(`/api/brand/${brand.id}`, "PUT", form); setBrand(b); if (cam) await refresh(); setView("kit"); }) : analyze();
                 }}>
                   {briefStep === 0 && <>
-                    <Field k="brand_name" l="Brand name" req ph="Brew & Bloom" form={form} setForm={setForm} />
-                    <Field k="industry" l="Industry" req ph="Cafe / Beverage" form={form} setForm={setForm} />
-                    <div className="sm:col-span-2"><label className="lbl" htmlFor="description">Short description <Req /></label><textarea id="description" required rows={3} className="inp" placeholder="A local cafe serving fresh, affordable coffee to busy students." value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></div>
+                    <Field k="brand_name" l="Brand name" req ph="Your brand name" form={form} setForm={setForm} />
+                    <Field k="industry" l="Industry" req ph="The industry you work in" form={form} setForm={setForm} />
+                    <div className="sm:col-span-2"><label className="lbl" htmlFor="description">Short description <Req /></label><textarea id="description" required rows={3} className="inp" placeholder="What you do, who it's for, and what makes you different" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></div>
                     <Field k="website" l="Website" ph="https://" form={form} setForm={setForm} />
-                    <Field k="colors" l="Brand colors" ph="#2E5E4E, #F4B860" hint="Hex codes, comma separated. Leave empty and we'll suggest a palette." form={form} setForm={setForm} />
+                    <Field k="colors" l="Brand colors" ph="#RRGGBB, #RRGGBB" hint="Hex codes, comma separated. Leave empty and we'll suggest a palette." form={form} setForm={setForm} />
                     {["logo", "product_image"].map((k) => <div key={k}><span className="lbl">{k === "logo" ? "Logo" : "Product image"}</span>
                       <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-dashed border-rule px-3 py-2.5 text-sm text-mute hover:border-ink/40 focus-within:border-ultra">
                         {form[k] ? <img src={form[k]} alt="" className="h-8 w-8 rounded object-cover" /> : <span className="grid h-8 w-8 place-items-center rounded bg-paper">{Icons.plus}</span>}
@@ -300,15 +301,15 @@ export default function App() {
                       </label></div>)}
                   </>}
                   {briefStep === 1 && <>
-                    <Field k="campaign" l="Campaign name" ph="Cold Brew Launch" form={form} setForm={setForm} />
-                    <Field k="product" l="Product or service" req ph="Cold brew coffee" form={form} setForm={setForm} />
-                    <Field k="goal" l="Goal" req ph="Launch our cold brew" form={form} setForm={setForm} />
-                    <Field k="audience" l="Audience" req ph="College students" form={form} setForm={setForm} />
-                    <div className="sm:col-span-2"><Field k="key_message" l="Key message" ph="Affordable cold brew for busy students." form={form} setForm={setForm} /></div>
+                    <Field k="campaign" l="Campaign name" ph="A short name for this campaign" form={form} setForm={setForm} />
+                    <Field k="product" l="Product or service" req ph="What you're promoting" form={form} setForm={setForm} />
+                    <Field k="goal" l="Goal" req ph="What you want this campaign to achieve" form={form} setForm={setForm} />
+                    <Field k="audience" l="Audience" req ph="Who you want to reach" form={form} setForm={setForm} />
+                    <div className="sm:col-span-2"><Field k="key_message" l="Key message" ph="The one thing people should remember" form={form} setForm={setForm} /></div>
                   </>}
                   {briefStep === 2 && <>
-                    <Field k="tone" l="Tone" req ph="Playful, youthful, energetic" form={form} setForm={setForm} />
-                    <Field k="avoid" l="Words to avoid" ph="cheap" hint="Comma separated." form={form} setForm={setForm} />
+                    <Field k="tone" l="Tone" req ph="A few words, such as friendly, confident" form={form} setForm={setForm} />
+                    <Field k="avoid" l="Words to avoid" ph="Words your brand never uses" hint="Comma separated." form={form} setForm={setForm} />
                     <fieldset className="sm:col-span-2"><legend className="lbl">Channels</legend>
                       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{PLATS.map((p) => { const on = form.platforms.includes(p); return <button type="button" key={p} aria-pressed={on} onClick={() => setForm({ ...form, platforms: on ? form.platforms.filter((x: string) => x !== p) : [...form.platforms, p] })} className={`flex items-start gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors ${on ? "border-ultra bg-ultra-soft" : "border-rule hover:border-ink/40"}`}>
                         <span className={`mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded border ${on ? "border-ultra bg-ultra text-white" : "border-rule bg-card"}`}>{on && Icons.check}</span>
@@ -322,7 +323,7 @@ export default function App() {
               <BriefPreview form={form} />
             </div>
             <ActionBar back={briefStep > 0 ? ["Back", () => setBriefStep(briefStep - 1)] : brand ? ["Back to brand kit", () => setView("kit")] : ["Dashboard", () => setView("home")]} note={`Step ${briefStep + 1} of 3`}>
-              {!brand && <button type="button" className="btn-text" onClick={() => setForm({ ...form, ...DEMO })}>Fill with sample brand</button>}
+              {!brand && briefStep === 0 && briefEmpty(form) && <button type="button" className="btn-text" onClick={() => setForm({ ...form, ...DEMO })}>Fill with sample brand</button>}
               <button form="brief" className="btn-primary" disabled={!!busy || (briefStep === 2 && !form.platforms.length)}>{briefStep < 2 ? "Next" : brand ? "Save changes" : "Build brand kit"}</button>
             </ActionBar>
           </Page>}
